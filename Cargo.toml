@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2024"
 rust-version = "1.99"
 description = "Send the webhooks Unmissed receives to the app on your machine."
+license = "MIT"
 publish = false
 
 [[bin]]

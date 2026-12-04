@@ -73,6 +73,10 @@ const SKIPPED_HEADERS: [&str; 9] = [
 ];
 
 const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
+const STREAM_SILENCE: Duration = Duration::from_secs(45);
+const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
+/// Waits before each retry when the local app can't be reached, like while it restarts on save.
+const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -182,6 +186,17 @@ fn agent() -> Agent {
         .into()
 }
 
+/// The server pings a quiet stream every 15 seconds, so a longer silence means the connection
+/// died without closing, like a laptop waking from sleep, and it's time to reconnect.
+fn stream_agent() -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .timeout_connect(Some(Duration::from_secs(10)))
+        .timeout_per_read(Some(STREAM_SILENCE))
+        .build()
+        .into()
+}
+
 /// The local app gets exactly what was asked for: no redirects followed elsewhere, no proxy in
 /// between, and a deadline so a hung handler can't stop the webhooks behind it.
 fn forwarding_agent() -> Agent {
@@ -221,9 +236,11 @@ fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> {
 }
 
 fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
-    let stream_agent = agent();
+    let stream_agent = stream_agent();
     let forward_agent = forwarding_agent();
     let mut after: Option<i64> = None;
+    // A reconnect sends the last few seconds again, in case one committed while disconnected.
+    let mut handled: Vec<(i64, Instant)> = Vec::new();
     let mut wait = Duration::from_secs(1);
 
     loop {
@@ -234,6 +251,12 @@ fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
         let connected = Instant::now();
 
         let problem = match api.get(&stream_agent, &path) {
+            Ok(response) if !is_event_stream(&response) => {
+                return Err(format!(
+                    "{} didn't answer with a webhook stream. Is UNMISSED_URL your Unmissed server?",
+                    api.server
+                ));
+            }
             Ok(mut response) => {
                 let events = Events::new(BufReader::new(response.body_mut().as_reader()));
 
@@ -250,8 +273,15 @@ fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
                         }
                         "webhook" => match serde_json::from_str::<Webhook>(&event.data) {
                             Ok(webhook) => {
-                                after = Some(webhook.id);
-                                println!("{}", deliver(&forward_agent, forward, &webhook));
+                                handled.retain(|(_, at)| at.elapsed() < REMEMBER_HANDLED);
+                                if handled.iter().any(|(id, _)| *id == webhook.id) {
+                                    continue;
+                                }
+                                handled.push((webhook.id, Instant::now()));
+                                // A webhook that committed late has a lower id, and mustn't move
+                                // the resume point back.
+                                after = after.max(Some(webhook.id));
+                                println!("{}", deliver(&forward_agent, forward, &webhook, &LOCAL_RETRY_WAITS));
                             }
                             Err(error) => eprintln!("Skipped a webhook the CLI couldn't read: {error}"),
                         },
@@ -275,8 +305,38 @@ fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
     }
 }
 
+fn is_event_stream(response: &ureq::http::Response<ureq::Body>) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// Headers to leave out when forwarding: the connection ones, and any the sender's `Connection`
+/// header named, since they were about the sender's hop, not the webhook.
+fn skipped(headers: &[(String, String)]) -> Vec<String> {
+    let named = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty());
+
+    SKIPPED_HEADERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(named)
+        .collect()
+}
+
 /// Sends one webhook to the local app, and describes how it went in one line.
-fn deliver(agent: &Agent, forward: &str, webhook: &Webhook) -> String {
+///
+/// When the app refuses the connection the webhook never arrived, so it's tried again after each
+/// of `waits`. Any answer, even a 500, is the app's and is shown once: sending it again would only
+/// repeat the bug being debugged. A timeout isn't retried either, since the app may have it.
+fn deliver(agent: &Agent, forward: &str, webhook: &Webhook, waits: &[Duration]) -> String {
     let time = webhook.created_at.get(11..19).unwrap_or_default();
     let label = format!("{time}  {} #{}", webhook.method, webhook.id);
 
@@ -291,22 +351,64 @@ fn deliver(agent: &Agent, forward: &str, webhook: &Webhook) -> String {
         Ok(body) => body,
         Err(error) => return format!("{label}  skipped: couldn't read the body ({error})"),
     };
+    let skipped = skipped(&webhook.headers);
 
-    let mut request = Request::builder().method(webhook.method.as_str()).uri(forward);
-    for (name, value) in &webhook.headers {
-        if !SKIPPED_HEADERS.contains(&name.to_ascii_lowercase().as_str()) {
-            request = request.header(name, value);
+    let mut retries = 0;
+    loop {
+        let mut request = Request::builder().method(webhook.method.as_str()).uri(forward);
+        for (name, value) in &webhook.headers {
+            if !skipped.contains(&name.to_ascii_lowercase()) {
+                request = request.header(name, value);
+            }
         }
-    }
-    let request = match request.body(body) {
-        Ok(request) => request,
-        Err(error) => return format!("{label}  skipped: {error}"),
-    };
+        let request = match request.body(body.clone()) {
+            Ok(request) => request,
+            Err(error) => return format!("{label}  skipped: {error}"),
+        };
 
-    let started = Instant::now();
-    match agent.run(request) {
-        Ok(response) => format!("{label}  → {}  {} ms", response.status(), started.elapsed().as_millis()),
-        Err(error) => format!("{label}  → couldn't reach {forward}: {error}"),
+        let started = Instant::now();
+        let error = match agent.run(request) {
+            Ok(response) => {
+                let after = match retries {
+                    0 => String::new(),
+                    1 => "  (after 1 retry)".to_owned(),
+                    retries => format!("  (after {retries} retries)"),
+                };
+                return format!(
+                    "{label}  → {}  {} ms{after}",
+                    response.status(),
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(error) => error,
+        };
+
+        let Some(wait) = waits.get(retries).filter(|_| unreachable(&error)) else {
+            return if retries == 0 {
+                format!("{label}  → couldn't reach {forward}: {error}")
+            } else {
+                format!("{label}  → couldn't reach {forward}, gave up after {retries} retries")
+            };
+        };
+        if retries == 0 {
+            println!("{label}  → couldn't reach {forward}: {error}, retrying…");
+        }
+        thread::sleep(*wait);
+        retries += 1;
+    }
+}
+
+/// Whether the request never reached the app, so sending it again can't make it run twice.
+fn unreachable(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::NotConnected
+        ),
+        _ => false,
     }
 }
 
@@ -339,5 +441,79 @@ mod tests {
         assert_eq!(pick(&sources()[..1], None).unwrap().id, 1);
         assert!(pick(&sources(), None).unwrap_err().starts_with("Which source?"));
         assert!(pick(&[], None).is_err());
+    }
+
+    fn webhook() -> Webhook {
+        Webhook {
+            id: 7,
+            method: "POST".into(),
+            headers: vec![
+                ("Connection".into(), "close, X-Hop".into()),
+                ("X-Hop".into(), "1".into()),
+                ("X-Kept".into(), "1".into()),
+            ],
+            body: STANDARD.encode("{}"),
+            rejection: None,
+            duplicate_of: None,
+            created_at: "2026-12-04T12:03:11Z".into(),
+        }
+    }
+
+    const NO_WAIT: [Duration; 2] = [Duration::ZERO, Duration::ZERO];
+
+    #[test]
+    fn leaves_out_headers_the_connection_header_names() {
+        let skipped = skipped(&webhook().headers);
+        assert!(skipped.contains(&"x-hop".to_owned()));
+        assert!(skipped.contains(&"connection".to_owned()));
+        assert!(!skipped.contains(&"x-kept".to_owned()));
+    }
+
+    #[test]
+    fn retries_an_app_that_cant_be_reached_then_gives_up() {
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let line = deliver(
+            &forwarding_agent(),
+            &format!("http://127.0.0.1:{port}/"),
+            &webhook(),
+            &NO_WAIT,
+        );
+        assert!(line.ends_with("gave up after 2 retries"), "{line}");
+    }
+
+    #[test]
+    fn shows_an_error_answer_once() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let read = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+            request
+        });
+
+        let line = deliver(
+            &forwarding_agent(),
+            &format!("http://127.0.0.1:{port}/"),
+            &webhook(),
+            &NO_WAIT,
+        );
+        let request = server.join().unwrap();
+
+        // Only one request was taken, so a retry would have ended in "gave up".
+        assert!(line.contains("→ 500"), "{line}");
+        assert!(request.contains("x-kept: 1"));
+        assert!(!request.contains("x-hop"));
     }
 }

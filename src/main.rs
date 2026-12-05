@@ -1,84 +1,77 @@
+mod api;
+mod auth;
+mod destinations;
+mod http;
+mod listen;
+mod login;
+mod output;
+mod sources;
 mod sse;
+#[cfg(test)]
+mod test_server;
+mod webhooks;
 
-use std::io::BufReader;
 use std::process::ExitCode;
-use std::thread;
-use std::time::{Duration, Instant};
 
-use base64::Engine;
-use base64::engine::general_purpose::STANDARD;
 use clap::{Parser, Subcommand};
-use jiff::Timestamp;
-use jiff::tz::TimeZone;
-use serde::Deserialize;
-use ureq::Agent;
-use ureq::http::{Request, StatusCode};
+use serde_json::{Value, json};
 
-use crate::sse::Events;
+use crate::api::{Api, Auth, Call};
+use crate::auth::Store;
+use crate::output::{Output, or_dash};
 
-/// Send the webhooks Unmissed receives to the app on your machine.
+/// Unmissed from your terminal: send webhooks to the app on your machine, find and resend them,
+/// and set up sources and destinations.
 #[derive(Parser)]
 #[command(name = "unmissed", version)]
 struct Cli {
-    /// Your Unmissed server, like https://hooks.example.com.
+    /// Your Unmissed server, like https://hooks.example.com. Without it, the one you last signed in to.
     #[arg(long, env = "UNMISSED_URL", global = true, hide_env_values = true)]
     server: Option<String>,
-    /// A token from the CLI page of your Unmissed server.
+    /// An API token from the CLI page, for scripts and CI. Without it, the CLI uses your `unmissed login` sign-in.
     #[arg(long, env = "UNMISSED_TOKEN", global = true, hide_env_values = true)]
     token: Option<String>,
+    /// Print the server's JSON, for scripts and agents.
+    #[arg(long, global = true)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
+    /// Sign in to your Unmissed server in the browser.
+    Login {
+        /// Your Unmissed server, like https://hooks.example.com.
+        url: Option<String>,
+        /// Print the sign-in link instead of opening the browser.
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Sign out, and disconnect the CLI from your server.
+    Logout,
+    /// Show the server you're signed in to, as whom, and with what access.
+    Whoami,
     /// Send every new webhook a source receives to a URL on your machine.
     Listen {
-        /// The source's name or number. Optional when you only have one.
+        /// The source's name or id. Optional when you only have one.
         source: Option<String>,
         /// Where your app takes webhooks, like http://localhost:3000/webhooks.
         #[arg(long, short)]
         forward: String,
     },
-    /// List your sources.
-    Sources,
+    /// Find webhooks, see how they went, and resend them.
+    #[command(subcommand)]
+    Webhooks(webhooks::Command),
+    /// List and set up sources, the services that send you webhooks.
+    Sources {
+        #[command(subcommand)]
+        command: Option<sources::Command>,
+    },
+    /// List and set up destinations, your apps that webhooks go to.
+    #[command(subcommand)]
+    Destinations(destinations::Command),
 }
-
-#[derive(Clone, Debug, Deserialize)]
-struct Source {
-    id: i64,
-    name: String,
-}
-
-#[derive(Deserialize)]
-struct Webhook {
-    id: i64,
-    method: String,
-    headers: Vec<(String, String)>,
-    body: String,
-    rejection: Option<String>,
-    duplicate_of: Option<i64>,
-    created_at: String,
-}
-
-/// Headers that describe the connection to Unmissed rather than the webhook itself.
-const SKIPPED_HEADERS: [&str; 9] = [
-    "host",
-    "content-length",
-    "connection",
-    "keep-alive",
-    "transfer-encoding",
-    "te",
-    "upgrade",
-    "accept-encoding",
-    "proxy-connection",
-];
-
-const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
-const STREAM_SILENCE: Duration = Duration::from_secs(45);
-const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
-/// Waits before each retry when the local app can't be reached, like while it restarts on save.
-const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
@@ -93,490 +86,309 @@ fn main() -> ExitCode {
 }
 
 fn run(cli: Cli) -> Result<(), String> {
-    let server = cli
-        .server
-        .ok_or("Set UNMISSED_URL to your Unmissed server, like https://hooks.example.com.")?;
-    let token = cli
-        .token
-        .ok_or("Set UNMISSED_TOKEN to a token from the CLI page of your Unmissed server.")?;
-    let api = Api {
-        server: server.trim_end_matches('/').to_owned(),
-        token,
-    };
+    let mut out = Output::terminal(cli.json);
+    let server = cli.server.filter(|server| !server.trim().is_empty());
+    let token = cli.token.filter(|token| !token.trim().is_empty());
 
     match cli.command {
-        Command::Sources => {
-            for source in api.sources()? {
-                println!("{:>4}  {}", source.id, source.name);
-            }
-            Ok(())
+        Command::Login { url, no_browser } => login(&Store::from_env()?, url.or(server), no_browser, &mut out),
+        Command::Logout => logout(&Store::from_env()?, server, token.is_some(), &mut out),
+        Command::Whoami => whoami(&connect(server, token, Store::from_env)?, &mut out),
+        Command::Listen { .. } if out.json => {
+            Err("`unmissed listen` doesn't have JSON output. Run it without --json.".to_owned())
         }
         Command::Listen { source, forward } => {
-            let source = pick(&api.sources()?, source.as_deref())?;
-            listen(&api, &source, &forward)
+            listen::run(&connect(server, token, Store::from_env)?, source.as_deref(), &forward)
         }
-    }
-}
-
-struct Api {
-    server: String,
-    token: String,
-}
-
-impl Api {
-    fn get(&self, agent: &Agent, path: &str) -> Result<ureq::http::Response<ureq::Body>, Failure> {
-        let url = format!("{}/api{path}", self.server);
-        let response = agent
-            .get(&url)
-            .header("authorization", format!("Bearer {}", self.token))
-            .header("accept", "application/json")
-            .call()
-            .map_err(|error| Failure::retry(format!("Couldn't reach {}: {error}", self.server)))?;
-
-        match response.status() {
-            StatusCode::UNAUTHORIZED => Err(Failure::permanent(
-                "That token doesn't work. Create a new one on the CLI page. If you can't see that page, ask an admin to make you a member.",
-            )),
-            StatusCode::FORBIDDEN => Err(Failure::permanent(refusal(response))),
-            StatusCode::NOT_FOUND => Err(Failure::permanent(format!(
-                "{url} wasn't found. Is UNMISSED_URL your Unmissed server, and does the source still exist?"
-            ))),
-            status if !status.is_success() => Err(Failure::retry(format!("{} answered {status}.", self.server))),
-            _ => Ok(response),
-        }
-    }
-
-    fn sources(&self) -> Result<Vec<Source>, String> {
-        let body = self
-            .get(&agent(), "/sources")
-            .map_err(|failure| failure.message)?
-            .body_mut()
-            .read_to_string()
-            .map_err(|error| format!("Couldn't read the answer from {}: {error}", self.server))?;
-
-        serde_json::from_str(&body).map_err(|error| format!("Unexpected answer from {}: {error}", self.server))
-    }
-}
-
-/// The server's reason for turning the token's owner away, such as being a viewer.
-fn refusal(mut response: ureq::http::Response<ureq::Body>) -> String {
-    #[derive(Deserialize)]
-    struct Refusal {
-        message: String,
-    }
-
-    response
-        .body_mut()
-        .read_to_string()
-        .ok()
-        .and_then(|body| serde_json::from_str::<Refusal>(&body).ok())
-        .map_or_else(
-            || "Your Unmissed server turned this token away. Ask an admin to check your role.".to_owned(),
-            |refusal| refusal.message,
-        )
-}
-
-/// Why a request failed, and whether trying again could help.
-struct Failure {
-    message: String,
-    permanent: bool,
-}
-
-impl Failure {
-    fn permanent(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            permanent: true,
-        }
-    }
-
-    fn retry(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            permanent: false,
-        }
-    }
-}
-
-/// An agent that hands back every status, so the CLI can say what went wrong in plain words.
-fn agent() -> Agent {
-    Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .build()
-        .into()
-}
-
-/// The server pings a quiet stream every 15 seconds, so a longer silence means the connection
-/// died without closing, like a laptop waking from sleep, and it's time to reconnect.
-fn stream_agent() -> Agent {
-    Agent::config_builder()
-        .http_status_as_error(false)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_per_read(Some(STREAM_SILENCE))
-        .build()
-        .into()
-}
-
-/// The local app gets exactly what was asked for: no redirects followed elsewhere, no proxy in
-/// between, and a deadline so a hung handler can't stop the webhooks behind it.
-fn forwarding_agent() -> Agent {
-    Agent::config_builder()
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .proxy(None)
-        .timeout_connect(Some(Duration::from_secs(10)))
-        .timeout_global(Some(Duration::from_secs(30)))
-        .build()
-        .into()
-}
-
-fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> {
-    let names = || {
-        sources
-            .iter()
-            .map(|source| format!("  {:>4}  {}", source.id, source.name))
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
-    let Some(wanted) = wanted else {
-        return match sources {
-            [] => Err("You don't have any sources yet. Add one in Unmissed first.".into()),
-            [only] => Ok(only.clone()),
-            _ => Err(format!("Which source? Pass its name or number:\n{}", names())),
-        };
-    };
-
-    sources
-        .iter()
-        .find(|source| source.id.to_string() == wanted)
-        .or_else(|| sources.iter().find(|source| source.name.eq_ignore_ascii_case(wanted)))
-        .cloned()
-        .ok_or_else(|| format!("No source called {wanted}. Your sources:\n{}", names()))
-}
-
-fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
-    let stream_agent = stream_agent();
-    let forward_agent = forwarding_agent();
-    // Without tz data, or with a bad TZDIR, times fall back to UTC rather than stopping the CLI.
-    let zone = TimeZone::try_system().ok();
-    let mut after: Option<i64> = None;
-    // A reconnect sends the last few seconds again, in case one committed while disconnected.
-    let mut handled: Vec<(i64, Instant)> = Vec::new();
-    let mut wait = Duration::from_secs(1);
-
-    loop {
-        let path = match after {
-            Some(after) => format!("/sources/{}/stream?after={after}", source.id),
-            None => format!("/sources/{}/stream", source.id),
-        };
-        let connected = Instant::now();
-
-        let problem = match api.get(&stream_agent, &path) {
-            Ok(response) if !is_event_stream(&response) => {
-                return Err(format!(
-                    "{} didn't answer with a webhook stream. Is UNMISSED_URL your Unmissed server?",
-                    api.server
-                ));
-            }
-            Ok(mut response) => {
-                let events = Events::new(BufReader::new(response.body_mut().as_reader()));
-
-                for event in events {
-                    let Ok(event) = event else { break };
-
-                    match event.name.as_str() {
-                        "ready" if after.is_none() => {
-                            after = event.data.parse().ok();
-                            println!(
-                                "Listening to {}. New webhooks go to {forward}. Press Ctrl+C to stop.",
-                                source.name
-                            );
-                        }
-                        "webhook" => match serde_json::from_str::<Webhook>(&event.data) {
-                            Ok(webhook) => {
-                                handled.retain(|(_, at)| at.elapsed() < REMEMBER_HANDLED);
-                                if handled.iter().any(|(id, _)| *id == webhook.id) {
-                                    continue;
-                                }
-                                handled.push((webhook.id, Instant::now()));
-                                // A webhook that committed late has a lower id, and mustn't move
-                                // the resume point back.
-                                after = after.max(Some(webhook.id));
-                                println!(
-                                    "{}",
-                                    deliver(&forward_agent, forward, &webhook, zone.as_ref(), &LOCAL_RETRY_WAITS)
-                                );
-                            }
-                            Err(error) => eprintln!("Skipped a webhook the CLI couldn't read: {error}"),
-                        },
-                        _ => {}
-                    }
-                }
-
-                format!("Lost the connection to {}.", api.server)
-            }
-            // A revoked token or a deleted source won't fix itself, so there's no point retrying...
-            Err(failure) if failure.permanent || after.is_none() => return Err(failure.message),
-            Err(failure) => failure.message,
-        };
-
-        if connected.elapsed() > MAX_RECONNECT_WAIT {
-            wait = Duration::from_secs(1);
-        }
-        eprintln!("{problem} Trying again in {}s...", wait.as_secs());
-        thread::sleep(wait);
-        wait = (wait * 2).min(MAX_RECONNECT_WAIT);
-    }
-}
-
-fn is_event_stream(response: &ureq::http::Response<ureq::Body>) -> bool {
-    response
-        .headers()
-        .get("content-type")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.split(';').next())
-        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
-}
-
-/// Headers to leave out when forwarding: the connection ones, and any the sender's `Connection`
-/// header named, since they were about the sender's hop, not the webhook.
-fn skipped(headers: &[(String, String)]) -> Vec<String> {
-    let named = headers
-        .iter()
-        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
-        .flat_map(|(_, value)| value.split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
-        .filter(|name| !name.is_empty());
-
-    SKIPPED_HEADERS
-        .iter()
-        .map(|name| (*name).to_owned())
-        .chain(named)
-        .collect()
-}
-
-/// The time of day a webhook arrived, in the local `zone`. The server sends UTC, which rarely
-/// matches the clock of whoever is watching, so it's labelled when there's no local zone to use.
-/// An unreadable time is shown as it came.
-fn arrived_at(created_at: &str, zone: Option<&TimeZone>) -> String {
-    let Ok(at) = created_at.parse::<Timestamp>() else {
-        return created_at.to_owned();
-    };
-
-    match zone {
-        Some(zone) => at.to_zoned_datetime(zone.clone()).strftime("%H:%M:%S").to_string(),
-        None => format!("{} UTC", at.strftime("%H:%M:%S")),
-    }
-}
-
-/// Sends one webhook to the local app, and describes how it went in one line.
-///
-/// When the app refuses the connection the webhook never arrived, so it's tried again after each
-/// of `waits`. Any answer, even a 500, is the app's and is shown once: sending it again would only
-/// repeat the bug being debugged. A timeout isn't retried either, since the app may have it.
-fn deliver(agent: &Agent, forward: &str, webhook: &Webhook, zone: Option<&TimeZone>, waits: &[Duration]) -> String {
-    let time = arrived_at(&webhook.created_at, zone);
-    let label = format!("{time}  {} #{}", webhook.method, webhook.id);
-
-    if let Some(rejection) = &webhook.rejection {
-        return format!("{label}  skipped: {rejection}");
-    }
-    if let Some(original) = webhook.duplicate_of {
-        return format!("{label}  skipped: a copy of #{original}");
-    }
-
-    let body = match STANDARD.decode(&webhook.body) {
-        Ok(body) => body,
-        Err(error) => return format!("{label}  skipped: couldn't read the body ({error})"),
-    };
-    let skipped = skipped(&webhook.headers);
-
-    let mut retries = 0;
-    loop {
-        let mut request = Request::builder().method(webhook.method.as_str()).uri(forward);
-        for (name, value) in &webhook.headers {
-            if !skipped.contains(&name.to_ascii_lowercase()) {
-                request = request.header(name, value);
-            }
-        }
-        let request = match request.body(body.clone()) {
-            Ok(request) => request,
-            Err(error) => return format!("{label}  skipped: {error}"),
-        };
-
-        let started = Instant::now();
-        let error = match agent.run(request) {
-            Ok(response) => {
-                let after = match retries {
-                    0 => String::new(),
-                    1 => "  (after 1 retry)".to_owned(),
-                    retries => format!("  (after {retries} retries)"),
-                };
-                return format!(
-                    "{label}  → {}  {} ms{after}",
-                    response.status(),
-                    started.elapsed().as_millis()
-                );
-            }
-            Err(error) => error,
-        };
-
-        let Some(wait) = waits.get(retries).filter(|_| unreachable(&error)) else {
-            return if retries == 0 {
-                format!("{label}  → couldn't reach {forward}: {error}")
-            } else {
-                format!("{label}  → couldn't reach {forward}, gave up after {retries} retries")
-            };
-        };
-        if retries == 0 {
-            println!("{label}  → couldn't reach {forward}: {error}, retrying…");
-        }
-        thread::sleep(*wait);
-        retries += 1;
-    }
-}
-
-/// Whether the request never reached the app, so sending it again can't make it run twice.
-fn unreachable(error: &ureq::Error) -> bool {
-    match error {
-        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
-        ureq::Error::Io(error) => matches!(
-            error.kind(),
-            std::io::ErrorKind::ConnectionRefused
-                | std::io::ErrorKind::ConnectionReset
-                | std::io::ErrorKind::NotConnected
+        Command::Webhooks(command) => webhooks::run(&connect(server, token, Store::from_env)?, command, &mut out),
+        Command::Sources { command } => sources::run(
+            &connect(server, token, Store::from_env)?,
+            command.unwrap_or(sources::Command::List),
+            &mut out,
         ),
-        _ => false,
+        Command::Destinations(command) => {
+            destinations::run(&connect(server, token, Store::from_env)?, command, &mut out)
+        }
     }
+}
+
+/// The server to talk to and how to sign in: an API token when one is set, otherwise the
+/// sign-in saved by `unmissed login`. A token never reads the saved sign-ins, so it works
+/// wherever a script runs, and never goes to a server it wasn't meant for.
+fn connect(
+    server: Option<String>,
+    token: Option<String>,
+    store: impl FnOnce() -> Result<Store, String>,
+) -> Result<Api, String> {
+    if let Some(token) = token {
+        let server = server.ok_or(
+            "Say which server this token is for. Set UNMISSED_URL or pass --server, like https://hooks.example.com.",
+        )?;
+        return Ok(Api {
+            server: login::server_url(&server)?,
+            auth: Auth::Token(token),
+        });
+    }
+
+    let store = store()?;
+    let credentials = store.load()?;
+    let server = match server {
+        Some(server) => login::server_url(&server)?,
+        None => credentials.default.clone().ok_or(
+            "Sign in first with `unmissed login <your server's address>`. For scripts, set UNMISSED_URL and UNMISSED_TOKEN to a token from the CLI page.",
+        )?,
+    };
+    if !credentials.sign_ins.contains_key(&server) {
+        return Err(auth::not_signed_in(&server));
+    }
+
+    Ok(Api {
+        server,
+        auth: Auth::SignIn(store),
+    })
+}
+
+fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Output) -> Result<(), String> {
+    let server = match server {
+        Some(server) => login::server_url(&server)?,
+        None => store.load()?.default.ok_or(
+            "Which server? Run `unmissed login` with your server's address, like `unmissed login https://hooks.example.com`.",
+        )?,
+    };
+
+    let sign_in = login::login(store, &server, &mut |url| {
+        if no_browser || !login::open_browser(url) {
+            eprintln!("To sign in to {server}, open this link in your browser:\n\n  {url}\n");
+        } else {
+            eprintln!("Opening your browser to sign in to {server}. If it doesn't open, go to:\n\n  {url}\n");
+        }
+        eprintln!("Waiting for you to finish in the browser...");
+    })?;
+
+    let api = Api {
+        server: server.clone(),
+        auth: Auth::SignIn(store.clone()),
+    };
+    let me = api.send(&Call::get("/api/v1/me")).ok();
+    if out.json {
+        out.print_json(&json!({ "server": server, "scope": sign_in.scope, "me": me }));
+        return Ok(());
+    }
+
+    let who = me
+        .as_ref()
+        .map(|me| format!(" as {}", or_dash(&me["email"])))
+        .unwrap_or_default();
+    if sign_in.read_only() {
+        out.line(format!(
+            "Signed in to {server}{who} with read-only access. To change things, run `unmissed login {server}` again and choose full access."
+        ));
+    } else {
+        out.line(format!("Signed in to {server}{who}."));
+    }
+
+    Ok(())
+}
+
+fn logout(store: &Store, server: Option<String>, token_set: bool, out: &mut Output) -> Result<(), String> {
+    let server = match server {
+        Some(server) => Some(login::server_url(&server)?),
+        None => store.load()?.default,
+    };
+    let Some(server) = server else {
+        if out.json {
+            out.print_json(&json!({ "server": null, "signed_out": false, "disconnected": false }));
+        } else {
+            out.line("You're not signed in.");
+        }
+        return Ok(());
+    };
+
+    let signed_out = login::logout(store, &server)?;
+    if out.json {
+        out.print_json(&json!({
+            "server": server,
+            "signed_out": signed_out.is_some(),
+            "disconnected": signed_out == Some(true),
+        }));
+        return Ok(());
+    }
+
+    let message = match signed_out {
+        None => format!("You're not signed in to {server}."),
+        Some(true) => format!("Signed out of {server}."),
+        Some(false) => format!(
+            "Signed out here, but couldn't reach {server} to disconnect the CLI. Disconnect it on your Account page there."
+        ),
+    };
+    out.line(message);
+    if token_set {
+        out.line("UNMISSED_TOKEN is still set, so commands go on using that token.");
+    }
+
+    Ok(())
+}
+
+fn whoami(api: &Api, out: &mut Output) -> Result<(), String> {
+    let me = api.send(&Call::get("/api/v1/me"))?;
+    let signed_in_with = match api.auth {
+        Auth::Token(_) => "token",
+        Auth::SignIn(_) => "login",
+    };
+    if out.json {
+        let mut me = me;
+        if let Value::Object(fields) = &mut me {
+            fields.insert("server".into(), json!(api.server));
+            fields.insert("signed_in_with".into(), json!(signed_in_with));
+        }
+        out.print_json(&me);
+        return Ok(());
+    }
+
+    let server = &api.server;
+    out.line(format!("Server  {server}"));
+    out.line(format!(
+        "Person  {} ({}), {}",
+        or_dash(&me["name"]),
+        or_dash(&me["email"]),
+        or_dash(&me["role"])
+    ));
+    let how = match signed_in_with {
+        "token" => format!("with the API token {}", or_dash(&me["via"]["name"])),
+        _ => "signed in with `unmissed login`".to_owned(),
+    };
+    let access = match me["access"].as_str() {
+        Some("read_only") => {
+            format!("Read-only, {how}. To change things, run `unmissed login {server}` and choose full access.")
+        }
+        _ => format!("Full access, {how}."),
+    };
+    out.line(format!("Access  {access}"));
+
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
+    use crate::output::testing::{captured, text};
+    use crate::test_server::{Reply, TestServer};
 
-    fn sources() -> Vec<Source> {
-        vec![
-            Source {
-                id: 1,
-                name: "Stripe".into(),
-            },
-            Source {
-                id: 2,
-                name: "GitHub".into(),
-            },
-        ]
+    fn me(access: &'static str, kind: &'static str) -> TestServer {
+        TestServer::start(move |_| {
+            Reply::json(
+                200,
+                json!({"name": "Sam", "email": "sam@example.com", "role": "admin", "access": access, "via": {"kind": kind, "id": 1, "name": "My laptop"}}),
+            )
+        })
     }
 
     #[test]
-    fn picks_a_source_by_number_or_name() {
-        assert_eq!(pick(&sources(), Some("2")).unwrap().name, "GitHub");
-        assert_eq!(pick(&sources(), Some("stripe")).unwrap().id, 1);
-        assert!(pick(&sources(), Some("Shopify")).unwrap_err().contains("GitHub"));
-    }
+    fn whoami_shows_the_server_person_and_access() {
+        let server = me("full", "api_token");
+        let api = Api {
+            server: server.url.clone(),
+            auth: Auth::Token("unm_test".into()),
+        };
+        let (mut out, printed, _) = captured(false, None);
 
-    #[test]
-    fn picks_the_only_source_when_none_is_named() {
-        assert_eq!(pick(&sources()[..1], None).unwrap().id, 1);
-        assert!(pick(&sources(), None).unwrap_err().starts_with("Which source?"));
-        assert!(pick(&[], None).is_err());
-    }
+        whoami(&api, &mut out).unwrap();
 
-    fn webhook() -> Webhook {
-        Webhook {
-            id: 7,
-            method: "POST".into(),
-            headers: vec![
-                ("Connection".into(), "close, X-Hop".into()),
-                ("X-Hop".into(), "1".into()),
-                ("X-Kept".into(), "1".into()),
-            ],
-            body: STANDARD.encode("{}"),
-            rejection: None,
-            duplicate_of: None,
-            created_at: "2026-12-04T12:03:11Z".into(),
-        }
-    }
-
-    const NO_WAIT: [Duration; 2] = [Duration::ZERO, Duration::ZERO];
-
-    #[test]
-    fn shows_when_a_webhook_arrived_in_the_local_time_zone() {
-        use jiff::tz::Offset;
-
-        let india = TimeZone::fixed(Offset::from_seconds(5 * 3600 + 30 * 60).unwrap());
-        let new_york = TimeZone::fixed(Offset::constant(-5));
-
-        assert_eq!(arrived_at("2026-12-04T12:03:11Z", Some(&india)), "17:33:11");
-        assert_eq!(arrived_at("2026-12-04T02:03:11.482913Z", Some(&new_york)), "21:03:11");
-        assert_eq!(arrived_at("yesterday", Some(&TimeZone::UTC)), "yesterday");
-    }
-
-    #[test]
-    fn labels_the_time_utc_when_the_local_time_zone_is_unknown() {
-        assert_eq!(arrived_at("2026-12-04T12:03:11Z", None), "12:03:11 UTC");
-        assert_eq!(arrived_at("2026-12-04T23:59:59.9Z", None), "23:59:59 UTC");
-        assert_eq!(arrived_at("yesterday", None), "yesterday");
-    }
-
-    #[test]
-    fn leaves_out_headers_the_connection_header_names() {
-        let skipped = skipped(&webhook().headers);
-        assert!(skipped.contains(&"x-hop".to_owned()));
-        assert!(skipped.contains(&"connection".to_owned()));
-        assert!(!skipped.contains(&"x-kept".to_owned()));
-    }
-
-    #[test]
-    fn retries_an_app_that_cant_be_reached_then_gives_up() {
-        // A port nothing listens on.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let line = deliver(
-            &forwarding_agent(),
-            &format!("http://127.0.0.1:{port}/"),
-            &webhook(),
-            Some(&TimeZone::UTC),
-            &NO_WAIT,
+        assert_eq!(
+            text(&printed),
+            format!(
+                "Server  {}\nPerson  Sam (sam@example.com), admin\nAccess  Full access, with the API token My laptop.\n",
+                server.url
+            )
         );
-        assert!(line.starts_with("12:03:11  POST #7"), "{line}");
-        assert!(line.ends_with("gave up after 2 retries"), "{line}");
     }
 
     #[test]
-    fn shows_an_error_answer_once() {
-        use std::io::{Read, Write};
+    fn whoami_says_how_to_get_full_access() {
+        let server = me("read_only", "oauth_client");
+        let (_dir, store) = auth::test_store_with(auth::test_sign_in(&server.url, auth::now() + 3600));
+        let api = Api {
+            server: server.url.clone(),
+            auth: Auth::SignIn(store),
+        };
+        let (mut out, printed, _) = captured(true, None);
 
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server = thread::spawn(move || {
-            let (mut stream, _) = listener.accept().unwrap();
-            let mut buffer = [0; 4096];
-            let read = stream.read(&mut buffer).unwrap();
-            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
-            stream
-                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                .unwrap();
-            request
-        });
+        whoami(&api, &mut out).unwrap();
 
-        let line = deliver(
-            &forwarding_agent(),
-            &format!("http://127.0.0.1:{port}/"),
-            &webhook(),
-            None,
-            &NO_WAIT,
+        let me: Value = serde_json::from_str(&text(&printed)).unwrap();
+        assert_eq!(me["access"], "read_only");
+        assert_eq!(me["server"], server.url.as_str());
+        assert_eq!(me["signed_in_with"], "login");
+
+        let (mut out, printed, _) = captured(false, None);
+        whoami(&api, &mut out).unwrap();
+        assert!(text(&printed).contains(&format!(
+            "Access  Read-only, signed in with `unmissed login`. To change things, run `unmissed login {}` and choose full access.",
+            server.url
+        )));
+    }
+
+    #[test]
+    fn a_token_wins_over_a_sign_in_and_a_sign_in_needs_no_token() {
+        let (_dir, store) = auth::test_store_with(auth::test_sign_in("https://hooks.example.com", auth::now()));
+
+        let api = connect(None, None, || Ok(store.clone())).unwrap();
+        assert_eq!(api.server, "https://hooks.example.com");
+        assert!(matches!(api.auth, Auth::SignIn(_)));
+
+        let api = connect(Some("https://hooks.example.com/".into()), Some("unm_x".into()), || {
+            panic!("a token read the saved sign-ins")
+        })
+        .unwrap();
+        assert_eq!(api.server, "https://hooks.example.com");
+        assert!(matches!(api.auth, Auth::Token(ref token) if token == "unm_x"));
+
+        let error = connect(Some("https://other.example.com".into()), None, || Ok(store.clone()))
+            .err()
+            .unwrap();
+        assert!(
+            error.starts_with("You're not signed in to https://other.example.com."),
+            "{error}"
         );
-        let request = server.join().unwrap();
+    }
 
-        // Only one request was taken, so a retry would have ended in "gave up".
-        assert!(line.starts_with("12:03:11 UTC  POST #7"), "{line}");
-        assert!(line.contains("→ 500"), "{line}");
-        assert!(request.contains("x-kept: 1"));
-        assert!(!request.contains("x-hop"));
+    #[test]
+    fn with_nothing_set_it_says_how_to_sign_in() {
+        let dir = auth::tempdir::Dir::new();
+        let store = Store::at(dir.path());
+
+        let error = connect(None, None, || Ok(store.clone())).err().unwrap();
+        assert!(error.starts_with("Sign in first with `unmissed login"), "{error}");
+
+        // A token never falls back to whichever server was signed in to last.
+        let (_dir, store) = auth::test_store_with(auth::test_sign_in("https://hooks.example.com", auth::now()));
+        let error = connect(None, Some("unm_x".into()), || Ok(store.clone())).err().unwrap();
+        assert_eq!(
+            error,
+            "Say which server this token is for. Set UNMISSED_URL or pass --server, like https://hooks.example.com."
+        );
+    }
+
+    #[test]
+    fn logging_out_with_json_says_what_happened() {
+        let dir = auth::tempdir::Dir::new();
+        let store = Store::at(dir.path());
+        let (mut out, printed, _) = captured(true, None);
+
+        logout(&store, None, true, &mut out).unwrap();
+
+        let printed: Value = serde_json::from_str(&text(&printed)).unwrap();
+        assert_eq!(
+            printed,
+            json!({"server": null, "signed_out": false, "disconnected": false})
+        );
+    }
+
+    #[test]
+    fn the_cli_parses() {
+        use clap::CommandFactory;
+        Cli::command().debug_assert();
     }
 }

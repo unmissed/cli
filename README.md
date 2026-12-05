@@ -1,6 +1,6 @@
 # unmissed
 
-The Unmissed CLI sends every webhook a source receives to the app on your machine, so you can debug with real traffic.
+The Unmissed CLI brings your webhook inbox to the terminal. Send the webhooks a source receives to the app on your machine, find the ones that failed and resend them, and set up sources and destinations, without opening the browser.
 
 ## Install
 
@@ -18,19 +18,74 @@ curl -fsSL https://github.com/unmissed/unmissed/releases/latest/download/unmisse
 
 Builds for each release are also on the [releases page](https://github.com/unmissed/unmissed/releases).
 
-## Use it
+## Sign in
 
-Create a token on the CLI page of your Unmissed server. Viewers can't use the CLI. Ask an admin to make you a member. Then:
+```sh
+unmissed login https://hooks.example.com
+```
+
+Your browser opens on your Unmissed server. Pick full access or read-only and you're signed in. The CLI keeps the sign-in fresh by itself, so you only sign in again if you sign out or go 90 days without using it.
+
+```sh
+unmissed whoami   # the server, who you are and what you can do
+unmissed logout   # sign out and disconnect the CLI from your server
+```
+
+The sign-in is saved in `~/.config/unmissed/credentials.json`, which only you can read. Set `UNMISSED_CONFIG_DIR` to keep it somewhere else.
+
+### Scripts and CI
+
+Create a token on the CLI page of your Unmissed server instead, and set it with the server's address:
 
 ```sh
 export UNMISSED_URL=https://hooks.example.com
 export UNMISSED_TOKEN=unm_...
-
-unmissed sources
-unmissed listen "My source" --forward http://localhost:3000/webhooks
 ```
 
-Run `unmissed --help` for every option.
+A token wins over a sign-in and always needs `UNMISSED_URL` (or `--server`), so it only goes to the server you name. Revoke it on the CLI page to stop it working.
+
+## Send webhooks to your app
+
+```sh
+unmissed listen Stripe --forward http://localhost:3000/webhooks
+```
+
+Every new webhook Stripe sends goes to your app as it arrives, with its headers and body exactly as sent, so signature checks still pass. Viewers and read-only sign-ins can't listen.
+
+## Find and resend webhooks
+
+```sh
+unmissed webhooks list --status failed --since 1h
+unmissed webhooks list --source Stripe -q cus_123
+unmissed webhooks show 42           # add --full for the whole body
+unmissed webhooks failures          # what's failing, grouped by destination and response
+unmissed webhooks resend 42
+unmissed webhooks resend --status failed --since 1h
+```
+
+Resending many first counts what matches and asks before it sends. Add `--dry-run` to only count, or `--yes` to skip the question. It keeps going past the server's 1,000-a-request cap until every match is resent.
+
+## Set up sources and destinations
+
+```sh
+unmissed sources                    # list them
+unmissed sources create Stripe --forward-url https://app.example.com/webhooks --signature-scheme stripe --signing-secret -
+unmissed sources show Stripe
+unmissed sources update Stripe --retention-days 30
+unmissed destinations create https://app.example.com/billing
+unmissed sources connect Stripe 3 --filter-field type --filter-values "invoice.*"
+unmissed sources filter Stripe 3 --every
+unmissed sources disconnect Stripe 3
+unmissed destinations list
+```
+
+`--signing-secret -` reads the secret from stdin, so it stays out of your shell history. Only admins can change sources and destinations.
+
+## For scripts and agents
+
+Add `--json` to any command but `listen` for the server's JSON instead of text. With `--json`, commands that would ask first need `--yes`. Errors go to stderr with a plain reason and what to do next, and the exit code is 1.
+
+Run `unmissed --help`, or `--help` after any command, for every option.
 
 ## Licence
 

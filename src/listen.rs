@@ -1,0 +1,538 @@
+//! `unmissed listen`: every new webhook a source receives, sent to the app on this computer.
+
+use std::io::BufReader;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+use serde::Deserialize;
+use ureq::Agent;
+use ureq::http::Request;
+
+use crate::api::{Api, Call};
+use crate::auth::now;
+use crate::http;
+use crate::sse::Events;
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Source {
+    pub id: i64,
+    pub name: String,
+}
+
+#[derive(Deserialize)]
+struct Webhook {
+    id: i64,
+    method: String,
+    headers: Vec<(String, String)>,
+    body: String,
+    rejection: Option<String>,
+    duplicate_of: Option<i64>,
+    created_at: String,
+}
+
+/// Headers that describe the connection to Unmissed rather than the webhook itself.
+const SKIPPED_HEADERS: [&str; 9] = [
+    "host",
+    "content-length",
+    "connection",
+    "keep-alive",
+    "transfer-encoding",
+    "te",
+    "upgrade",
+    "accept-encoding",
+    "proxy-connection",
+];
+
+const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
+const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
+/// Waits before each retry when the local app can't be reached, like while it restarts on save.
+const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+
+pub fn run(api: &Api, wanted: Option<&str>, forward: &str) -> Result<(), String> {
+    let (sources, paths) = sources(api)?;
+    let source = pick(&sources, wanted)?;
+
+    listen(api, &source, forward, paths)
+}
+
+/// Where a server keeps its API: `/api/v1`, or `/api` on servers from before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Paths {
+    V1,
+    Old,
+}
+
+impl Paths {
+    fn stream(self, source: i64) -> String {
+        match self {
+            Self::V1 => format!("/api/v1/sources/{source}/stream"),
+            Self::Old => format!("/api/sources/{source}/stream"),
+        }
+    }
+}
+
+/// The sources' ids and names, from a server of any age.
+pub fn sources(api: &Api) -> Result<(Vec<Source>, Paths), String> {
+    let (list, paths) = match api.send(&Call::get("/api/v1/sources")) {
+        Ok(list) => (list, Paths::V1),
+        Err(failure) if failure.status == Some(404) => (api.send(&Call::get("/api/sources"))?, Paths::Old),
+        Err(failure) => return Err(failure.message),
+    };
+
+    let sources = serde_json::from_value(list).map_err(|_| {
+        format!(
+            "{} didn't answer like an Unmissed server. Check the address.",
+            api.server
+        )
+    })?;
+
+    Ok((sources, paths))
+}
+
+pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> {
+    let names = || {
+        sources
+            .iter()
+            .map(|source| format!("  {:>4}  {}", source.id, crate::output::clean(&source.name)))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let Some(wanted) = wanted else {
+        return match sources {
+            [] => Err("You don't have any sources yet. Add one with `unmissed sources create`.".into()),
+            [only] => Ok(only.clone()),
+            _ => Err(format!("Which source? Pass its name or number:\n{}", names())),
+        };
+    };
+
+    sources
+        .iter()
+        .find(|source| source.id.to_string() == wanted)
+        .or_else(|| sources.iter().find(|source| source.name.eq_ignore_ascii_case(wanted)))
+        .cloned()
+        .ok_or_else(|| match sources {
+            [] => format!("No source called {wanted}. You don't have any sources yet."),
+            _ => format!("No source called {wanted}. Your sources:\n{}", names()),
+        })
+}
+
+fn listen(api: &Api, source: &Source, forward: &str, paths: Paths) -> Result<(), String> {
+    let stream_agent = http::stream_agent();
+    let forward_agent = http::forwarding_agent();
+    // Without tz data, or with a bad TZDIR, times fall back to UTC rather than stopping the CLI.
+    let zone = TimeZone::try_system().ok();
+    let mut after: Option<i64> = None;
+    // A reconnect sends the last few seconds again, in case one committed while disconnected.
+    let mut handled: Vec<(i64, Instant)> = Vec::new();
+    let mut wait = Duration::from_secs(1);
+
+    loop {
+        let call = Call::get(paths.stream(source.id))
+            .query("after", after)
+            .about(format!("source {}", source.name));
+        let connected = Instant::now();
+
+        let problem = match api.response_until(&stream_agent, &call) {
+            Ok((response, _)) if !is_event_stream(&response) => {
+                return Err(format!(
+                    "{} didn't answer with a webhook stream. Is it your Unmissed server?",
+                    api.server
+                ));
+            }
+            Ok((mut response, expires_at)) => {
+                let events = Events::new(BufReader::new(response.body_mut().as_reader()));
+
+                for event in events {
+                    let Ok(event) = event else { break };
+
+                    match event.name.as_str() {
+                        "ready" if after.is_none() => {
+                            after = event.data.parse().ok();
+                            println!(
+                                "Listening to {}. New webhooks go to {forward}. Press Ctrl+C to stop.",
+                                crate::output::clean(&source.name)
+                            );
+                        }
+                        "webhook" => match serde_json::from_str::<Webhook>(&event.data) {
+                            Ok(webhook) => {
+                                handled.retain(|(_, at)| at.elapsed() < REMEMBER_HANDLED);
+                                if handled.iter().any(|(id, _)| *id == webhook.id) {
+                                    continue;
+                                }
+                                handled.push((webhook.id, Instant::now()));
+                                // A webhook that committed late has a lower id, and mustn't move
+                                // the resume point back.
+                                after = after.max(Some(webhook.id));
+                                println!(
+                                    "{}",
+                                    deliver(&forward_agent, forward, &webhook, zone.as_ref(), &LOCAL_RETRY_WAITS)
+                                );
+                            }
+                            Err(error) => eprintln!("Skipped a webhook the CLI couldn't read: {error}"),
+                        },
+                        _ => {}
+                    }
+                }
+
+                // The server ends a stream when its access token expires. Picking up with a
+                // renewed one is routine, so it happens straight away and without a word.
+                if expired(expires_at) {
+                    continue;
+                }
+                format!("Lost the connection to {}.", api.server)
+            }
+            // A revoked token or a deleted source won't fix itself, so there's no point retrying...
+            Err(failure) if failure.permanent() || after.is_none() => return Err(failure.message),
+            Err(failure) => {
+                if let Some(seconds) = failure.retry_after {
+                    wait = wait.max(Duration::from_secs(seconds));
+                }
+                failure.message
+            }
+        };
+
+        if connected.elapsed() > MAX_RECONNECT_WAIT {
+            wait = Duration::from_secs(1);
+        }
+        eprintln!("{problem} Trying again in {}s...", wait.as_secs());
+        thread::sleep(wait);
+        wait = (wait * 2).min(MAX_RECONNECT_WAIT);
+    }
+}
+
+/// Whether a token that expired at `expires_at` has run out, or nearly has.
+fn expired(expires_at: Option<i64>) -> bool {
+    expires_at.is_some_and(|at| at - now() <= 60)
+}
+
+fn is_event_stream(response: &ureq::http::Response<ureq::Body>) -> bool {
+    response
+        .headers()
+        .get("content-type")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.split(';').next())
+        .is_some_and(|media_type| media_type.trim().eq_ignore_ascii_case("text/event-stream"))
+}
+
+/// Headers to leave out when forwarding: the connection ones, and any the sender's `Connection`
+/// header named, since they were about the sender's hop, not the webhook.
+fn skipped(headers: &[(String, String)]) -> Vec<String> {
+    let named = headers
+        .iter()
+        .filter(|(name, _)| name.eq_ignore_ascii_case("connection"))
+        .flat_map(|(_, value)| value.split(','))
+        .map(|name| name.trim().to_ascii_lowercase())
+        .filter(|name| !name.is_empty());
+
+    SKIPPED_HEADERS
+        .iter()
+        .map(|name| (*name).to_owned())
+        .chain(named)
+        .collect()
+}
+
+/// The time of day a webhook arrived, in the local `zone`. The server sends UTC, which rarely
+/// matches the clock of whoever is watching, so it's labelled when there's no local zone to use.
+/// An unreadable time is shown as it came.
+fn arrived_at(created_at: &str, zone: Option<&TimeZone>) -> String {
+    let Ok(at) = created_at.parse::<Timestamp>() else {
+        return crate::output::clean(created_at);
+    };
+
+    match zone {
+        Some(zone) => at.to_zoned_datetime(zone.clone()).strftime("%H:%M:%S").to_string(),
+        None => format!("{} UTC", at.strftime("%H:%M:%S")),
+    }
+}
+
+/// Sends one webhook to the local app, and describes how it went in one line.
+///
+/// When the app refuses the connection the webhook never arrived, so it's tried again after each
+/// of `waits`. Any answer, even a 500, is the app's and is shown once: sending it again would only
+/// repeat the bug being debugged. A timeout isn't retried either, since the app may have it.
+fn deliver(agent: &Agent, forward: &str, webhook: &Webhook, zone: Option<&TimeZone>, waits: &[Duration]) -> String {
+    let time = arrived_at(&webhook.created_at, zone);
+    let label = format!("{time}  {} #{}", crate::output::clean(&webhook.method), webhook.id);
+
+    if let Some(rejection) = &webhook.rejection {
+        return format!("{label}  skipped: {}", crate::output::clean(rejection));
+    }
+    if let Some(original) = webhook.duplicate_of {
+        return format!("{label}  skipped: a copy of #{original}");
+    }
+
+    let body = match STANDARD.decode(&webhook.body) {
+        Ok(body) => body,
+        Err(error) => return format!("{label}  skipped: couldn't read the body ({error})"),
+    };
+    let skipped = skipped(&webhook.headers);
+
+    let mut retries = 0;
+    loop {
+        let mut request = Request::builder().method(webhook.method.as_str()).uri(forward);
+        for (name, value) in &webhook.headers {
+            if !skipped.contains(&name.to_ascii_lowercase()) {
+                request = request.header(name, value);
+            }
+        }
+        let request = match request.body(body.clone()) {
+            Ok(request) => request,
+            Err(error) => return format!("{label}  skipped: {error}"),
+        };
+
+        let started = Instant::now();
+        let error = match agent.run(request) {
+            Ok(response) => {
+                let after = match retries {
+                    0 => String::new(),
+                    1 => "  (after 1 retry)".to_owned(),
+                    retries => format!("  (after {retries} retries)"),
+                };
+                return format!(
+                    "{label}  → {}  {} ms{after}",
+                    response.status(),
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(error) => error,
+        };
+
+        let Some(wait) = waits.get(retries).filter(|_| unreachable(&error)) else {
+            return if retries == 0 {
+                format!("{label}  → couldn't reach {forward}: {error}")
+            } else {
+                format!("{label}  → couldn't reach {forward}, gave up after {retries} retries")
+            };
+        };
+        if retries == 0 {
+            println!("{label}  → couldn't reach {forward}: {error}, retrying…");
+        }
+        thread::sleep(*wait);
+        retries += 1;
+    }
+}
+
+/// Whether the request never reached the app, so sending it again can't make it run twice.
+fn unreachable(error: &ureq::Error) -> bool {
+    match error {
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => true,
+        ureq::Error::Io(error) => matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::NotConnected
+        ),
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::api::Auth;
+    use crate::test_server::{Reply, TestServer};
+
+    fn sources() -> Vec<Source> {
+        vec![
+            Source {
+                id: 1,
+                name: "Stripe".into(),
+            },
+            Source {
+                id: 2,
+                name: "GitHub".into(),
+            },
+        ]
+    }
+
+    #[test]
+    fn picks_a_source_by_number_or_name() {
+        assert_eq!(pick(&sources(), Some("2")).unwrap().name, "GitHub");
+        assert_eq!(pick(&sources(), Some("stripe")).unwrap().id, 1);
+        assert!(pick(&sources(), Some("Shopify")).unwrap_err().contains("GitHub"));
+    }
+
+    #[test]
+    fn picks_the_only_source_when_none_is_named() {
+        assert_eq!(pick(&sources()[..1], None).unwrap().id, 1);
+        assert!(pick(&sources(), None).unwrap_err().starts_with("Which source?"));
+        assert!(pick(&[], None).is_err());
+    }
+
+    #[test]
+    fn uses_the_old_paths_on_a_server_from_before_v1() {
+        let old = TestServer::start(|request| match request.path.as_str() {
+            "/api/sources" => Reply::json(200, json!([{"id": 4, "name": "Stripe"}])),
+            _ => Reply::json(404, json!({"message": "Not Found"})),
+        });
+        let new = TestServer::start(|_| Reply::json(200, json!([{"id": 4, "name": "Stripe", "receiving_url": null}])));
+        let api = |server: &TestServer| Api {
+            server: server.url.clone(),
+            auth: Auth::Token("unm_test".into()),
+        };
+
+        let (found, paths) = super::sources(&api(&old)).unwrap();
+        assert_eq!((found[0].id, paths), (4, Paths::Old));
+        assert_eq!(paths.stream(4), "/api/sources/4/stream");
+
+        let (found, paths) = super::sources(&api(&new)).unwrap();
+        assert_eq!((found[0].name.as_str(), paths), ("Stripe", Paths::V1));
+        assert_eq!(paths.stream(4), "/api/v1/sources/4/stream");
+    }
+
+    #[test]
+    fn a_stream_ending_with_its_token_reconnects_quietly() {
+        let renewals = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let renewed = renewals.clone();
+        let server = TestServer::start(move |request| match request.path.as_str() {
+            "/oauth/token" => {
+                let n = renewed.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                Reply::json(
+                    200,
+                    json!({"access_token": format!("unm_at_{n}"), "refresh_token": format!("unm_rt_{n}"), "expires_in": 30}),
+                )
+            }
+            // The first stream ends as its token runs out. The second, when the source is gone.
+            _ if request.query.contains_key("after") => Reply::json(404, json!({"message": "Not Found"})),
+            _ => Reply {
+                status: 200,
+                headers: vec![("content-type".into(), "text/event-stream".into())],
+                body: "event: ready\ndata: 7\n\n".into(),
+            },
+        });
+        let (_dir, store) = crate::auth::test_store_with(crate::auth::test_sign_in(&server.url, now() - 10));
+        let api = Api {
+            server: server.url.clone(),
+            auth: Auth::SignIn(store),
+        };
+        let source = Source {
+            id: 4,
+            name: "Stripe".into(),
+        };
+        let started = Instant::now();
+
+        let error = listen(&api, &source, "http://127.0.0.1:9/webhooks", Paths::V1).unwrap_err();
+
+        assert_eq!(error, "There's no source Stripe. It may have been deleted.");
+        let streams = server.requests_to("/api/v1/sources/4/stream");
+        assert_eq!(streams.len(), 2);
+        assert_eq!(streams[0].bearer(), Some("unm_at_1"));
+        assert_eq!(streams[1].bearer(), Some("unm_at_2"));
+        assert_eq!(streams[1].query["after"], "7");
+        // A noisy reconnect waits a second first.
+        assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn only_a_token_about_to_run_out_counts_as_expired() {
+        assert!(expired(Some(now() - 5)));
+        assert!(expired(Some(now() + 30)));
+        assert!(!expired(Some(now() + 600)));
+        // An API token doesn't expire, so a dropped stream is worth mentioning.
+        assert!(!expired(None));
+    }
+
+    fn webhook() -> Webhook {
+        Webhook {
+            id: 7,
+            method: "POST".into(),
+            headers: vec![
+                ("Connection".into(), "close, X-Hop".into()),
+                ("X-Hop".into(), "1".into()),
+                ("X-Kept".into(), "1".into()),
+            ],
+            body: STANDARD.encode("{}"),
+            rejection: None,
+            duplicate_of: None,
+            created_at: "2026-12-04T12:03:11Z".into(),
+        }
+    }
+
+    const NO_WAIT: [Duration; 2] = [Duration::ZERO, Duration::ZERO];
+
+    #[test]
+    fn shows_when_a_webhook_arrived_in_the_local_time_zone() {
+        use jiff::tz::Offset;
+
+        let india = TimeZone::fixed(Offset::from_seconds(5 * 3600 + 30 * 60).unwrap());
+        let new_york = TimeZone::fixed(Offset::constant(-5));
+
+        assert_eq!(arrived_at("2026-12-04T12:03:11Z", Some(&india)), "17:33:11");
+        assert_eq!(arrived_at("2026-12-04T02:03:11.482913Z", Some(&new_york)), "21:03:11");
+        assert_eq!(arrived_at("yesterday", Some(&TimeZone::UTC)), "yesterday");
+    }
+
+    #[test]
+    fn labels_the_time_utc_when_the_local_time_zone_is_unknown() {
+        assert_eq!(arrived_at("2026-12-04T12:03:11Z", None), "12:03:11 UTC");
+        assert_eq!(arrived_at("2026-12-04T23:59:59.9Z", None), "23:59:59 UTC");
+        assert_eq!(arrived_at("yesterday", None), "yesterday");
+    }
+
+    #[test]
+    fn leaves_out_headers_the_connection_header_names() {
+        let skipped = skipped(&webhook().headers);
+        assert!(skipped.contains(&"x-hop".to_owned()));
+        assert!(skipped.contains(&"connection".to_owned()));
+        assert!(!skipped.contains(&"x-kept".to_owned()));
+    }
+
+    #[test]
+    fn retries_an_app_that_cant_be_reached_then_gives_up() {
+        // A port nothing listens on.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let line = deliver(
+            &http::forwarding_agent(),
+            &format!("http://127.0.0.1:{port}/"),
+            &webhook(),
+            Some(&TimeZone::UTC),
+            &NO_WAIT,
+        );
+        assert!(line.starts_with("12:03:11  POST #7"), "{line}");
+        assert!(line.ends_with("gave up after 2 retries"), "{line}");
+    }
+
+    #[test]
+    fn shows_an_error_answer_once() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0; 4096];
+            let read = stream.read(&mut buffer).unwrap();
+            let request = String::from_utf8_lossy(&buffer[..read]).to_ascii_lowercase();
+            stream
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                .unwrap();
+            request
+        });
+
+        let line = deliver(
+            &http::forwarding_agent(),
+            &format!("http://127.0.0.1:{port}/"),
+            &webhook(),
+            None,
+            &NO_WAIT,
+        );
+        let request = server.join().unwrap();
+
+        // Only one request was taken, so a retry would have ended in "gave up".
+        assert!(line.starts_with("12:03:11 UTC  POST #7"), "{line}");
+        assert!(line.contains("→ 500"), "{line}");
+        assert!(request.contains("x-kept: 1"));
+        assert!(!request.contains("x-hop"));
+    }
+}

@@ -20,7 +20,7 @@ Builds for each release are also on the [releases page](https://github.com/unmis
 
 ## Use it
 
-Create a token on the CLI page of your Unmissed server, then:
+Create a token on the CLI page of your Unmissed server. Viewers can't use the CLI. Ask an admin to make you a member. Then:
 
 ```sh
 export UNMISSED_URL=https://hooks.example.com

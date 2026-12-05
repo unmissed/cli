@@ -5,6 +5,8 @@ edition = "2024"
 rust-version = "1.99"
 description = "Send the webhooks Unmissed receives to the app on your machine."
 license = "MIT"
+repository = "https://github.com/unmissed/unmissed"
+homepage = "https://unmissed.dev"
 publish = false
 
 [[bin]]
@@ -19,6 +21,13 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ureq = "3.5"
 
+[package.metadata.dist]
+dist = true
+
 [profile.release]
 strip = true
 lto = true
+
+# The profile dist builds releases with.
+[profile.dist]
+inherits = "release"

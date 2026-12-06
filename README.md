@@ -44,6 +44,16 @@ export UNMISSED_TOKEN=unm_...
 
 A token wins over a sign-in and always needs `UNMISSED_URL` (or `--server`), so it only goes to the server you name. Revoke it on the CLI page to stop it working.
 
+### Your own certificate authority
+
+The CLI trusts the same certificates your system does. If your server's certificate comes from your own certificate authority, like a company's or a homelab's, add that to your system's trusted certificates:
+
+- macOS: open it in Keychain Access and set it to Always Trust, or run `sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain ca.pem`.
+- Debian, Ubuntu and Alpine: copy it to `/usr/local/share/ca-certificates/ca.crt` and run `sudo update-ca-certificates`.
+- Fedora and RHEL: copy it to `/etc/pki/ca-trust/source/anchors/` and run `sudo update-ca-trust`.
+
+To trust the certificates in a file instead of the system's, set `SSL_CERT_FILE` to it. The public certificate authorities are always trusted.
+
 ## Send webhooks to your app
 
 ```sh

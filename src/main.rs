@@ -355,6 +355,27 @@ mod tests {
     }
 
     #[test]
+    fn a_server_with_an_untrusted_certificate_says_how_to_trust_it() {
+        let ca = crate::test_server::PrivateCa::new();
+        let server = TestServer::start_tls(&ca, |_| Reply::json(200, json!({})));
+        let api = Api {
+            server: server.url.clone(),
+            auth: Auth::Token("unm_test".into()),
+        };
+        let (mut out, _, _) = captured(false, None);
+
+        let error = whoami(&api, &mut out).unwrap_err();
+
+        assert!(
+            error.starts_with(&format!(
+                "This computer doesn't trust the certificate {} uses.",
+                server.url
+            )),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn with_nothing_set_it_says_how_to_sign_in() {
         let dir = auth::tempdir::Dir::new();
         let store = Store::at(dir.path());

@@ -254,9 +254,9 @@ fn refresh(saved: &SignIn) -> Result<SignIn, Refresh> {
             ("resource", saved.resource.as_str()),
         ])
         .map_err(|error| {
-            Refresh::Failed(format!(
-                "Couldn't reach {server} to renew your sign-in: {error}. Check your connection and try again."
-            ))
+            Refresh::Failed(http::certificate_problem(server, &error).unwrap_or_else(|| {
+                format!("Couldn't reach {server} to renew your sign-in: {error}. Check your connection and try again.")
+            }))
         })?;
     let status = response.status();
     let body = response.body_mut().read_to_string().unwrap_or_default();

@@ -143,7 +143,10 @@ pub fn login(store: &Store, server: &str, open: &mut dyn FnMut(&str)) -> Result<
             ("code_verifier", verifier.as_str()),
             ("resource", resource.resource.as_str()),
         ])
-        .map_err(|error| format!("Couldn't reach {server} to finish signing in: {error}"))?;
+        .map_err(|error| {
+            http::certificate_problem(server, &error)
+                .unwrap_or_else(|| format!("Couldn't reach {server} to finish signing in: {error}"))
+        })?;
     let status = response.status();
     let body = response.body_mut().read_to_string().unwrap_or_default();
     if !status.is_success() {
@@ -227,7 +230,10 @@ fn get_json<T: serde::de::DeserializeOwned>(agent: &ureq::Agent, server: &str, u
         .get(url)
         .header("accept", "application/json")
         .call()
-        .map_err(|error| format!("Couldn't reach {server}: {error}. Check the address and your connection."))?;
+        .map_err(|error| {
+            http::certificate_problem(server, &error)
+                .unwrap_or_else(|| format!("Couldn't reach {server}: {error}. Check the address and your connection."))
+        })?;
     if response.status().as_u16() == 404 {
         return Ok(None);
     }

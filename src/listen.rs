@@ -303,6 +303,9 @@ fn deliver(agent: &Agent, forward: &str, webhook: &Webhook, zone: Option<&TimeZo
         };
 
         let Some(wait) = waits.get(retries).filter(|_| unreachable(&error)) else {
+            if let Some(problem) = http::certificate_problem(forward, &error) {
+                return format!("{label}  → {problem}");
+            }
             return if retries == 0 {
                 format!("{label}  → couldn't reach {forward}: {error}")
             } else {
@@ -337,7 +340,7 @@ mod tests {
 
     use super::*;
     use crate::api::Auth;
-    use crate::test_server::{Reply, TestServer};
+    use crate::test_server::{PrivateCa, Reply, TestServer};
 
     fn sources() -> Vec<Source> {
         vec![
@@ -501,6 +504,23 @@ mod tests {
         );
         assert!(line.starts_with("12:03:11  POST #7"), "{line}");
         assert!(line.ends_with("gave up after 2 retries"), "{line}");
+    }
+
+    #[test]
+    fn says_how_to_trust_an_app_with_its_own_certificate_authority() {
+        let ca = PrivateCa::new();
+        let app = TestServer::start_tls(&ca, |_| Reply::json(200, json!({})));
+
+        let line = deliver(&http::forwarding_agent(), &app.url, &webhook(), None, &NO_WAIT);
+
+        assert!(
+            line.starts_with(&format!(
+                "12:03:11 UTC  POST #7  → This computer doesn't trust the certificate {} uses.",
+                app.url
+            )),
+            "{line}"
+        );
+        assert!(app.requests.lock().unwrap().is_empty());
     }
 
     #[test]

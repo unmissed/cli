@@ -6,6 +6,10 @@ use std::net::TcpListener;
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use rcgen::{BasicConstraints, CertificateParams, IsCa, Issuer, KeyPair};
+use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+use rustls::{ServerConfig, ServerConnection, StreamOwned};
+
 #[derive(Clone, Debug)]
 pub struct Request {
     pub method: String,
@@ -54,8 +58,18 @@ pub struct TestServer {
 impl TestServer {
     /// Answers every request with `handler`, on its own thread, until the test ends.
     pub fn start(handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
+        Self::serve(None, handler)
+    }
+
+    /// Like `start`, over https with a certificate from `ca`.
+    pub fn start_tls(ca: &PrivateCa, handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
+        Self::serve(Some(ca.server_config()), handler)
+    }
+
+    fn serve(tls: Option<Arc<ServerConfig>>, handler: impl Fn(&Request) -> Reply + Send + Sync + 'static) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}", listener.local_addr().unwrap());
+        let scheme = if tls.is_some() { "https" } else { "http" };
+        let url = format!("{scheme}://{}", listener.local_addr().unwrap());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let seen = requests.clone();
         let handler = Arc::new(handler);
@@ -65,22 +79,18 @@ impl TestServer {
                 let Ok(stream) = stream else { continue };
                 let handler = handler.clone();
                 let seen = seen.clone();
-                thread::spawn(move || {
-                    let Some(request) = read(&stream) else { return };
-                    seen.lock().unwrap().push(request.clone());
-                    let reply = handler(&request);
-                    let mut stream = stream;
-                    let mut head = format!(
-                        "HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n",
-                        reply.status,
-                        reply.body.len()
-                    );
-                    for (name, value) in &reply.headers {
-                        head.push_str(&format!("{name}: {value}\r\n"));
+                let tls = tls.clone();
+                thread::spawn(move || match tls {
+                    None => answer(stream, &*handler, &seen),
+                    Some(config) => {
+                        let Ok(connection) = ServerConnection::new(config) else {
+                            return;
+                        };
+                        let mut stream = StreamOwned::new(connection, stream);
+                        answer(&mut stream, &*handler, &seen);
+                        stream.conn.send_close_notify();
+                        let _ = stream.flush();
                     }
-                    head.push_str("\r\n");
-                    let _ = stream.write_all(head.as_bytes());
-                    let _ = stream.write_all(reply.body.as_bytes());
                 });
             }
         });
@@ -99,7 +109,24 @@ impl TestServer {
     }
 }
 
-fn read(stream: &std::net::TcpStream) -> Option<Request> {
+fn answer(mut stream: impl Read + Write, handler: &dyn Fn(&Request) -> Reply, seen: &Mutex<Vec<Request>>) {
+    let Some(request) = read(&mut stream) else { return };
+    seen.lock().unwrap().push(request.clone());
+    let reply = handler(&request);
+    let mut head = format!(
+        "HTTP/1.1 {} X\r\ncontent-length: {}\r\nconnection: close\r\n",
+        reply.status,
+        reply.body.len()
+    );
+    for (name, value) in &reply.headers {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(reply.body.as_bytes());
+}
+
+fn read(stream: impl Read) -> Option<Request> {
     let mut reader = BufReader::new(stream);
     let mut line = String::new();
     reader.read_line(&mut line).ok()?;
@@ -135,4 +162,41 @@ fn read(stream: &std::net::TcpStream) -> Option<Request> {
         headers,
         body: String::from_utf8_lossy(&body).into_owned(),
     })
+}
+
+/// A certificate authority of its own, like a company's or a homelab's, that nothing trusts until
+/// it's added to the system.
+pub struct PrivateCa {
+    pub pem: String,
+    issuer: Issuer<'static, KeyPair>,
+}
+
+impl PrivateCa {
+    pub fn new() -> Self {
+        let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params.distinguished_name.push(rcgen::DnType::CommonName, "Homelab CA");
+        let key = KeyPair::generate().unwrap();
+        let certificate = params.self_signed(&key).unwrap();
+
+        Self {
+            pem: certificate.pem(),
+            issuer: Issuer::new(params, key),
+        }
+    }
+
+    fn server_config(&self) -> Arc<ServerConfig> {
+        let key = KeyPair::generate().unwrap();
+        let certificate = CertificateParams::new(vec!["127.0.0.1".to_owned()])
+            .unwrap()
+            .signed_by(&key, &self.issuer)
+            .unwrap();
+        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der()));
+        let config = ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.der().clone()], key)
+            .unwrap();
+
+        Arc::new(config)
+    }
 }

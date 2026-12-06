@@ -209,10 +209,12 @@ impl Api {
         let request = request.body(body).map_err(|error| Failure::new(error.to_string()))?;
 
         agent.run(request).map_err(|error| {
-            Failure::new(format!(
-                "Couldn't reach {}: {error}. Check the address and your connection.",
-                self.server
-            ))
+            Failure::new(http::certificate_problem(&self.server, &error).unwrap_or_else(|| {
+                format!(
+                    "Couldn't reach {}: {error}. Check the address and your connection.",
+                    self.server
+                )
+            }))
         })
     }
 

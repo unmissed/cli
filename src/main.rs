@@ -179,7 +179,11 @@ fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Outp
         .as_ref()
         .map(|me| format!(" as {}", or_dash(&me["email"])))
         .unwrap_or_default();
-    if sign_in.read_only() {
+    if sign_in.read_only() && me.as_ref().is_some_and(is_viewer) {
+        out.line(format!(
+            "Signed in to {server}{who} with read-only access. You're a Viewer, so to change things, ask an admin to make you a member."
+        ));
+    } else if sign_in.read_only() {
         out.line(format!(
             "Signed in to {server}{who} with read-only access. To change things, run `unmissed login {server}` again and choose full access."
         ));
@@ -258,6 +262,9 @@ fn whoami(api: &Api, out: &mut Output) -> Result<(), String> {
         _ => "signed in with `unmissed login`".to_owned(),
     };
     let access = match me["access"].as_str() {
+        Some("read_only") if is_viewer(&me) => {
+            format!("Read-only, {how}. To change things, ask an admin to make you a member.")
+        }
         Some("read_only") => {
             format!("Read-only, {how}. To change things, run `unmissed login {server}` and choose full access.")
         }
@@ -266,6 +273,11 @@ fn whoami(api: &Api, out: &mut Output) -> Result<(), String> {
     out.line(format!("Access  {access}"));
 
     Ok(())
+}
+
+/// Viewers can only ever sign in read-only, so choosing full access isn't a way forward for them.
+fn is_viewer(me: &Value) -> bool {
+    me["role"] == "viewer"
 }
 
 #[cfg(test)]
@@ -277,10 +289,14 @@ mod tests {
     use crate::test_server::{Reply, TestServer};
 
     fn me(access: &'static str, kind: &'static str) -> TestServer {
+        me_as("admin", access, kind)
+    }
+
+    fn me_as(role: &'static str, access: &'static str, kind: &'static str) -> TestServer {
         TestServer::start(move |_| {
             Reply::json(
                 200,
-                json!({"name": "Sam", "email": "sam@example.com", "role": "admin", "access": access, "via": {"kind": kind, "id": 1, "name": "My laptop"}}),
+                json!({"name": "Sam", "email": "sam@example.com", "role": role, "access": access, "via": {"kind": kind, "id": 1, "name": "My laptop"}}),
             )
         })
     }
@@ -328,6 +344,23 @@ mod tests {
             "Access  Read-only, signed in with `unmissed login`. To change things, run `unmissed login {}` and choose full access.",
             server.url
         )));
+    }
+
+    #[test]
+    fn whoami_tells_a_viewer_to_ask_an_admin() {
+        let server = me_as("viewer", "read_only", "oauth_client");
+        let (_dir, store) = auth::test_store_with(auth::test_sign_in(&server.url, auth::now() + 3600));
+        let api = Api {
+            server: server.url.clone(),
+            auth: Auth::SignIn(store),
+        };
+        let (mut out, printed, _) = captured(false, None);
+
+        whoami(&api, &mut out).unwrap();
+
+        assert!(text(&printed).contains(
+            "Access  Read-only, signed in with `unmissed login`. To change things, ask an admin to make you a member."
+        ));
     }
 
     #[test]

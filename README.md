@@ -18,13 +18,15 @@ curl -fsSL https://github.com/unmissed/unmissed/releases/latest/download/unmisse
 
 Builds for each release are also on the [releases page](https://github.com/unmissed/unmissed/releases).
 
+The CLI needs an up-to-date Unmissed server. If a command doesn't work, [update Unmissed on your server](https://unmissed.dev/docs/upgrade) first.
+
 ## Sign in
 
 ```sh
 unmissed login https://hooks.example.com
 ```
 
-Your browser opens on your Unmissed server. Pick full access or read-only and you're signed in. The CLI keeps the sign-in fresh by itself, so you only sign in again if you sign out or go 90 days without using it.
+Your browser opens on your Unmissed server. Pick full access or read-only and you're signed in. Viewers get read-only. The CLI keeps the sign-in fresh by itself, so you only sign in again if you sign out or go 90 days without using it.
 
 ```sh
 unmissed whoami   # the server, who you are and what you can do
@@ -42,7 +44,7 @@ export UNMISSED_URL=https://hooks.example.com
 export UNMISSED_TOKEN=unm_...
 ```
 
-A token wins over a sign-in and always needs `UNMISSED_URL` (or `--server`), so it only goes to the server you name. Revoke it on the CLI page to stop it working.
+A token wins over a sign-in, so unset `UNMISSED_TOKEN` to use your sign-in again. It always needs `UNMISSED_URL` (or `--server`), so it only goes to the server you name. Revoke it on the CLI page to stop it working.
 
 ### Your own certificate authority
 
@@ -60,7 +62,7 @@ To trust the certificates in a file instead of the system's, set `SSL_CERT_FILE`
 unmissed listen Stripe --forward http://localhost:3000/webhooks
 ```
 
-Every new webhook Stripe sends goes to your app as it arrives, with its headers and body exactly as sent, so signature checks still pass. Viewers and read-only sign-ins can't listen.
+New webhooks from Stripe go to your app as they arrive, with the body exactly as sent and the sender's headers, so signature checks still pass. Rejected webhooks and duplicates are skipped. Viewers and read-only sign-ins can't listen.
 
 ## Find and resend webhooks
 
@@ -73,7 +75,7 @@ unmissed webhooks resend 42
 unmissed webhooks resend --status failed --since 1h
 ```
 
-Resending many first counts what matches and asks before it sends. Add `--dry-run` to only count, or `--yes` to skip the question. It keeps going past the server's 1,000-a-request cap until every match is resent.
+Resending many first counts what matches and asks before it sends. Add `--dry-run` to only count, or `--yes` to skip the question. The count stops at 100,000, so past that it means 100,000 or more. It keeps going past the server's 1,000-a-request cap until every match is resent.
 
 ## Set up sources and destinations
 

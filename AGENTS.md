@@ -32,7 +32,7 @@ CI also runs `dist plan`, and builds every release target when a pull request ch
 
 ## Releases
 
-Pushing a tag like `v0.3.1` builds the CLI for macOS and Linux with dist, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the steps. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
+Pushing a tag like `v0.3.1` builds the CLI for Apple silicon Macs and for Linux on x64 and arm64 with dist, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the steps. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
 
 ## Conventions
 

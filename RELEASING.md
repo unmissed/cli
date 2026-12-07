@@ -1,6 +1,6 @@
 # Releasing the CLI
 
-The CLI is released with [dist](https://opensource.axo.dev/cargo-dist/). Pushing a tag like `v0.3.1` builds it for macOS and Linux, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap).
+The CLI is released with [dist](https://opensource.axo.dev/cargo-dist/). Pushing a tag like `v0.3.1` builds it for Apple silicon Macs and for Linux on x64 and arm64, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap).
 
 To cut a release:
 

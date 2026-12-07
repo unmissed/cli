@@ -6,7 +6,7 @@ It works with an [Unmissed](https://github.com/unmissed/unmissed) server, the on
 
 ## Install
 
-On macOS or Linux:
+On a Mac with Apple silicon, or on Linux (x64 or arm64):
 
 ```sh
 brew install unmissed/tap/unmissed
@@ -18,7 +18,13 @@ Or with the install script:
 curl -fsSL https://github.com/unmissed/cli/releases/latest/download/unmissed-cli-installer.sh | sh
 ```
 
-The script puts `unmissed` in `~/.local/bin`. Builds for each release are also on the [releases page](https://github.com/unmissed/cli/releases).
+The script puts `unmissed` in `~/.local/bin`. Builds for each release are also on the [releases page](https://github.com/unmissed/cli/releases). The Linux builds are static, so they run on any Linux.
+
+On an Intel Mac, build it from source with [Rust](https://rustup.rs) instead:
+
+```sh
+cargo install --locked --git https://github.com/unmissed/cli
+```
 
 The CLI needs an up-to-date Unmissed server. If a command doesn't work, [update Unmissed on your server](https://unmissed.dev/docs/upgrade) first.
 

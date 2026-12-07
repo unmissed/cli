@@ -1,0 +1,38 @@
+# Temporary: runs the Homebrew publish job's brew steps on each runner, without pushing. Removed before merge.
+name: Temporary Homebrew check
+
+on:
+    push:
+        branches: [fix/homebrew-publish]
+
+permissions:
+    contents: read
+
+jobs:
+    brew:
+        strategy:
+            fail-fast: false
+            matrix:
+                runner: ["ubuntu-26.04", "blacksmith-2vcpu-ubuntu-2604"]
+        runs-on: ${{ matrix.runner }}
+        env:
+            GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  repository: "unmissed/homebrew-tap"
+            - name: Fetch the 0.4.0 formula
+              run: gh release download v0.4.0 -R unmissed/cli -p unmissed.rb -D Formula --clobber
+            - name: Commit formula files (same commands as the release job, minus the push)
+              run: |
+                  git config --global user.name "check"
+                  git config --global user.email "check@example.invalid"
+                  ls -ld /home/linuxbrew/.linuxbrew/Cellar || true
+                  whoami
+                  export PATH="/home/linuxbrew/.linuxbrew/bin:$PATH"
+                  brew update
+                  brew style --except-cops FormulaAudit/Homepage,FormulaAudit/Desc,FormulaAuditStrict --fix "Formula/unmissed.rb" || true
+                  git add "Formula/unmissed.rb"
+                  git commit -m "unmissed 0.4.0" || echo "nothing to commit: tap already has this formula"
+                  git log --oneline -1

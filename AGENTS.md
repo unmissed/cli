@@ -1,0 +1,48 @@
+# Unmissed CLI
+
+The `unmissed` command-line tool for an [Unmissed](https://github.com/unmissed/unmissed) server, written in Rust. It talks to the server's HTTP API and never touches its database.
+
+## Project layout
+
+- `src/main.rs`: the commands and their options (clap), and how each one runs.
+- `src/api.rs`: calls to the server's API and the errors they turn into.
+- `src/http.rs`: the HTTP client and which certificates it trusts.
+- `src/auth.rs` and `src/login.rs`: the saved sign-in and the browser sign-in flow.
+- `src/listen.rs` and `src/sse.rs`: `unmissed listen`, which streams new webhooks and forwards them.
+- `src/webhooks.rs`, `src/sources.rs`, `src/destinations.rs`: the commands for each resource.
+- `src/ids.rs`: the ID prefixes (`src_`, `dst_`, `wh_`) and the check for the wrong kind.
+- `src/output.rs`: text and `--json` output.
+- `src/test_server.rs`: a small HTTP and TLS server the tests run the CLI against.
+- `tests/`: tests that run the built binary.
+- `dist-workspace.toml`, `.github/build-setup.yml` and `.github/workflows/release.yml`: the release setup. See [RELEASING.md](RELEASING.md).
+
+## Checks
+
+Run these before you push. CI runs the same ones on every pull request, and a pull request merges only when they pass.
+
+```sh
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+```
+
+`cargo fmt` fixes the formatting. On macOS, if the build can't find the system SDK, run `export SDKROOT=$(xcrun --show-sdk-path)` first.
+
+CI also runs `dist plan`, and builds every release target when a pull request changes `Cargo.toml`, `Cargo.lock`, the dist config, the toolchain or a workflow.
+
+## Releases
+
+Pushing a tag like `v0.3.1` builds the CLI for macOS and Linux with dist, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the steps. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
+
+## Conventions
+
+- The CLI works against the server's API, so a change that needs the server to change too lands in the server first, then here.
+- Every error says what went wrong and what to do next. Errors go to stderr and exit with code 1.
+- Every command but `listen` takes `--json`. Keep the JSON the server's own, so scripts can rely on it.
+- Write plain, direct Rust. Comments explain a non-obvious why, never what the code does.
+- Test behaviour through the commands, against `src/test_server.rs`, rather than with throwaway scripts.
+
+## Commits and pull requests
+
+- Write the commit subject as the outcome for someone using the CLI, in plain words, like "Resend every failed webhook from the last hour". Put the details in a short list in the body.
+- One change per pull request. Squash-merge, so the pull request title becomes the commit on `main`.

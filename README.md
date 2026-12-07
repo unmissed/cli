@@ -1,6 +1,8 @@
-# unmissed
+# Unmissed CLI
 
 The Unmissed CLI brings your webhook inbox to the terminal. Send the webhooks a source receives to the app on your machine, find the ones that failed and resend them, and set up sources and destinations, without opening the browser.
+
+It works with an [Unmissed](https://github.com/unmissed/unmissed) server, the one you or your team already run. The full guide is in the [CLI docs](https://unmissed.dev/docs/cli).
 
 ## Install
 
@@ -13,10 +15,10 @@ brew install unmissed/tap/unmissed
 Or with the install script:
 
 ```sh
-curl -fsSL https://github.com/unmissed/unmissed/releases/latest/download/unmissed-cli-installer.sh | sh
+curl -fsSL https://github.com/unmissed/cli/releases/latest/download/unmissed-cli-installer.sh | sh
 ```
 
-Builds for each release are also on the [releases page](https://github.com/unmissed/unmissed/releases).
+The script puts `unmissed` in `~/.local/bin`. Builds for each release are also on the [releases page](https://github.com/unmissed/cli/releases).
 
 The CLI needs an up-to-date Unmissed server. If a command doesn't work, [update Unmissed on your server](https://unmissed.dev/docs/upgrade) first.
 
@@ -100,6 +102,10 @@ unmissed destinations list
 Add `--json` to any command but `listen` for the server's JSON instead of text. With `--json`, commands that would ask first need `--yes`. Errors go to stderr with a plain reason and what to do next, and the exit code is 1.
 
 Run `unmissed --help`, or `--help` after any command, for every option.
+
+## Contributing
+
+Pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and report security problems as [SECURITY.md](SECURITY.md) says.
 
 ## Licence
 

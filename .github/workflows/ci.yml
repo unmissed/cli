@@ -1,0 +1,198 @@
+name: CI
+
+on:
+    pull_request:
+        branches: [main]
+    push:
+        branches: [main]
+
+concurrency:
+    group: ci-${{ github.event.pull_request.number || github.ref }}
+    cancel-in-progress: true
+
+permissions: {}
+
+env:
+    CARGO_TERM_COLOR: always
+
+jobs:
+    fmt:
+        name: Format
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install the latest stable Rust
+              run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update && rustup default stable
+
+            - run: cargo fmt --check
+
+    clippy:
+        name: Clippy
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install the latest stable Rust
+              run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+
+            # Only main saves the cache, so a pull request can't change what later runs restore.
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+
+            - run: cargo clippy --locked --all-targets -- -D warnings
+
+    test:
+        name: Tests (${{ matrix.os }})
+        strategy:
+            fail-fast: false
+            matrix:
+                os: [ubuntu-24.04, macos-15]
+        runs-on: ${{ matrix.os }}
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install the latest stable Rust
+              run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+
+            - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              with:
+                  save-if: ${{ github.ref == 'refs/heads/main' }}
+
+            - run: cargo test --locked --no-fail-fast
+
+    plan:
+        name: Release plan
+        runs-on: ubuntu-24.04
+        permissions:
+            contents: read
+        outputs:
+            changed: ${{ steps.changes.outputs.changed }}
+            matrix: ${{ steps.plan.outputs.matrix }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  fetch-depth: 2
+
+            # The build job repeats build-setup.yml's step, because a workflow can't include steps from a file.
+            - name: Check the build sets up Rust as the release does
+              run: |
+                  diff <(yq -o=json -I=0 '.[]' .github/build-setup.yml) \
+                      <(yq -o=json -I=0 '.jobs.build.steps[] | select(.name == "Install the latest stable Rust")' .github/workflows/ci.yml)
+
+            # A pull request's checkout is a merge commit, so its first parent is main.
+            - id: changes
+              name: Find release changes
+              env:
+                  EVENT: ${{ github.event_name }}
+                  BEFORE: ${{ github.event.before }}
+              run: |
+                  base=HEAD^1
+                  if [[ $EVENT == push ]]; then
+                      base=$BEFORE
+                      if [[ $BEFORE =~ ^0+$ ]] || ! git fetch --quiet --depth=1 origin "$BEFORE"; then
+                          echo "changed=true" >> "$GITHUB_OUTPUT"
+                          exit 0
+                      fi
+                  fi
+                  pattern='^(Cargo\.toml$|Cargo\.lock$|dist-workspace\.toml$|rust-toolchain(\.toml)?$|\.cargo/|\.github/build-setup\.yml$|\.github/workflows/)'
+                  if ! files=$(git diff --name-only --no-renames "$base" HEAD); then
+                      echo "changed=true" >> "$GITHUB_OUTPUT"
+                  elif grep -qE "$pattern" <<<"$files"; then
+                      echo "changed=true" >> "$GITHUB_OUTPUT"
+                  else
+                      echo "changed=false" >> "$GITHUB_OUTPUT"
+                  fi
+
+            - name: Install dist
+              run: |
+                  version=$(sed -n 's/^cargo-dist-version = "\(.*\)"$/\1/p' dist-workspace.toml)
+                  curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v$version/cargo-dist-installer.sh" | sh
+
+            # Fails if .github/workflows/release.yml no longer matches dist-workspace.toml.
+            # The release builds from the same plan, so the build job's runners and containers match it.
+            - id: plan
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  dist plan --output-format=json > plan-dist-manifest.json
+                  jq -e '.ci.github.artifacts_matrix.include | length > 0' plan-dist-manifest.json > /dev/null
+                  echo "matrix=$(jq -c '.ci.github.artifacts_matrix' plan-dist-manifest.json)" >> "$GITHUB_OUTPUT"
+
+    build:
+        name: Release build (${{ join(matrix.targets, ', ') }})
+        needs: plan
+        if: needs.plan.outputs.changed == 'true'
+        strategy:
+            fail-fast: false
+            matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+        runs-on: ${{ matrix.runner }}
+        container: ${{ matrix.container && matrix.container.image || null }}
+        permissions:
+            contents: read
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install Rust non-interactively if not already installed
+              if: ${{ matrix.container }}
+              run: |
+                  if ! command -v cargo > /dev/null 2>&1; then
+                      curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
+                      echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+                  fi
+
+            # The same step .github/build-setup.yml adds to the release's build jobs.
+            - name: Install the latest stable Rust
+              run: rustup update stable --no-self-update && rustup default stable
+
+            - name: Install dist
+              run: ${{ matrix.install_dist.run }}
+
+            - name: Install dependencies
+              run: ${{ matrix.packages_install }}
+
+            - name: Build
+              run: |
+                  rustc --version
+                  dist build --print=linkage --output-format=json ${{ matrix.dist_args }} > dist-manifest.json
+
+    checks:
+        name: All checks
+        needs: [fmt, clippy, test, plan, build]
+        if: always()
+        runs-on: ubuntu-24.04
+        permissions:
+            actions: read
+        steps:
+            - name: Fail if any check failed
+              env:
+                  RESULTS: ${{ join(needs.*.result, ' ') }}
+              run: |
+                  echo "Results: $RESULTS"
+                  [[ ! $RESULTS =~ failure|cancelled ]]
+
+            # A matrix job GitHub cancelled for want of a runner can still leave the matrix's result at success.
+            - name: Fail if any job didn't succeed
+              env:
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  bad=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" \
+                      --jq '.jobs[] | select(.conclusion != null and .conclusion != "success" and .conclusion != "skipped") | "\(.name): \(.conclusion)"')
+                  echo "$bad"
+                  [[ -z $bad ]]

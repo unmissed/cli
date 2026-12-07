@@ -1,0 +1,34 @@
+# Releases the CLI with dist (https://opensource.axo.dev/cargo-dist/).
+[workspace]
+members = ["cargo:."]
+
+[dist]
+cargo-dist-version = "0.34.0"
+ci = "github"
+installers = ["shell", "homebrew"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+tap = "unmissed/homebrew-tap"
+formula = "unmissed"
+publish-jobs = ["homebrew"]
+# The shell installer puts the binary here, not in ~/.cargo/bin.
+install-path = "~/.local/bin"
+# CI runs `dist plan` on pull requests, so the release workflow only runs for tags.
+pr-run-mode = "skip"
+# Build jobs get a read-only token and sign what they build.
+github-attestations = true
+# Runner images can lag behind the CLI's rust-version, so build jobs update Rust first.
+github-build-setup = "../build-setup.yml"
+
+[dist.github-custom-runners]
+global = "ubuntu-24.04"
+x86_64-unknown-linux-musl = { runner = "ubuntu-24.04", host = "x86_64-unknown-linux-gnu" }
+aarch64-unknown-linux-musl = { runner = "ubuntu-24.04-arm", host = "aarch64-unknown-linux-gnu" }
+aarch64-apple-darwin = "macos-15"
+x86_64-apple-darwin = "macos-15-intel"
+
+# Latest release of each action, pinned to its commit.
+[dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" # v8.0.2
+"actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6" # v4.2.2

@@ -4,7 +4,7 @@ on:
     pull_request:
         branches: [main]
     push:
-        branches: [main, chore/standalone-repo]
+        branches: [main]
 
 concurrency:
     group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -87,13 +87,6 @@ jobs:
               with:
                   persist-credentials: false
                   fetch-depth: 2
-
-            - name: TEMP look for Homebrew
-              run: |
-                  ls -la /home/linuxbrew/.linuxbrew/bin/brew || true
-                  /home/linuxbrew/.linuxbrew/bin/brew --version || true
-                  command -v yq gh jq git || true
-                  cat /etc/os-release | head -3
 
             # The build job repeats build-setup.yml's step, because a workflow can't include steps from a file.
             - name: Check the build sets up Rust as the release does

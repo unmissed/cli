@@ -1,0 +1,75 @@
+name: Set up Rust
+description: Uses the runner's Rust when it's a stable release at least as new as rust-version in Cargo.toml and has the components, and installs the latest stable otherwise.
+
+inputs:
+    components:
+        description: The rustup components the job needs beyond rustc and cargo, separated by spaces, like "clippy".
+        required: false
+        default: ""
+
+runs:
+    using: composite
+    steps:
+        # macOS runs this with its bash 3.2, so the script avoids newer bash features.
+        - name: Set up Rust
+          shell: bash
+          env:
+              COMPONENTS: ${{ inputs.components }}
+          run: |
+              set -euo pipefail
+
+              required=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)
+              if [[ ! $required =~ ^([0-9]+)\.([0-9]+)(\.([0-9]+))?$ ]]; then
+                  echo "::error::Couldn't read rust-version from Cargo.toml. Set it to the oldest Rust the CLI builds with, like rust-version = \"1.99\"."
+                  exit 1
+              fi
+              need_major=${BASH_REMATCH[1]}
+              need_minor=${BASH_REMATCH[2]}
+              need_patch=${BASH_REMATCH[4]:-0}
+              needs="rustc cargo${COMPONENTS:+ $COMPONENTS}"
+
+              # Succeeds when the toolchain this repo resolves to is a stable release no older than rust-version
+              # and runs every command the job needs.
+              ready() {
+                  local version major minor patch component
+                  version=$(rustc --version 2>/dev/null) || return 1
+                  # Beta, nightly and dev builds carry a suffix after the patch number, so they don't match.
+                  [[ $version =~ ^rustc\ ([0-9]+)\.([0-9]+)\.([0-9]+)(\ |$) ]] || return 1
+                  major=${BASH_REMATCH[1]}
+                  minor=${BASH_REMATCH[2]}
+                  patch=${BASH_REMATCH[3]}
+                  if ((major != need_major)); then
+                      ((major > need_major)) || return 1
+                  elif ((minor != need_minor)); then
+                      ((minor > need_minor)) || return 1
+                  else
+                      ((patch >= need_patch)) || return 1
+                  fi
+                  cargo --version > /dev/null 2>&1 || return 1
+                  for component in $COMPONENTS; do
+                      case $component in
+                          rustfmt) cargo fmt --version ;;
+                          clippy) cargo clippy --version ;;
+                          *) rustup component list --installed | grep -E "^$component(-|$)" ;;
+                      esac > /dev/null 2>&1 || return 1
+                  done
+              }
+
+              if ready; then
+                  echo "Using the runner's $(rustc --version), which is at least $required and has what this job needs: $needs."
+                  exit 0
+              fi
+
+              echo "The runner's Rust ($(rustc --version 2>/dev/null || echo "none")) is older than $required, isn't stable or lacks one of: $needs. Installing the latest stable."
+              args=()
+              for component in $COMPONENTS; do
+                  args+=(--component "$component")
+              done
+              rustup toolchain install stable --profile minimal ${args[@]+"${args[@]}"} --no-self-update
+              rustup default stable
+
+              if ! ready; then
+                  echo "::error::Rust is still not set up after installing the latest stable: $(rustc --version 2>&1 || true). This repo needs stable Rust $required or newer with: $needs."
+                  exit 1
+              fi
+              echo "Using $(rustc --version)."

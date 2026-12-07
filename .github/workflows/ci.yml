@@ -16,6 +16,70 @@ env:
     CARGO_TERM_COLOR: always
 
 jobs:
+    # Decides which checks a run needs. Anything it can't tell counts as a change, so every check runs.
+    changes:
+        name: Changes
+        runs-on: blacksmith-2vcpu-ubuntu-2604
+        permissions:
+            contents: read
+        outputs:
+            code: ${{ steps.changes.outputs.code }}
+            release: ${{ steps.changes.outputs.release }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+                  fetch-depth: 2
+
+            # A pull request's checkout is a merge commit, so its first parent is main.
+            # code is false only for a pull request that changes nothing but the docs paths below.
+            # release is false only when the changed files are known and none of them is a release file.
+            - id: changes
+              name: Find what changed
+              env:
+                  EVENT: ${{ github.event_name }}
+                  BEFORE: ${{ github.event.before }}
+              run: |
+                  code=true
+                  release=true
+                  base=
+                  if [[ $EVENT == pull_request ]]; then
+                      if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+                          base='HEAD^1'
+                      fi
+                  elif [[ $EVENT == push && ! $BEFORE =~ ^0*$ ]] && git fetch --quiet --depth=1 origin "$BEFORE"; then
+                      base=$BEFORE
+                  fi
+
+                  # Files that can't change the build, the tests or the release: the license, Markdown and images
+                  # at the top or under docs/, and GitHub's issue and pull request templates.
+                  docs='^(LICENSE|[^/]+\.(md|png|jpe?g|gif|svg|webp)|docs/.+\.(md|png|jpe?g|gif|svg|webp)|\.github/[^/]+\.md|\.github/ISSUE_TEMPLATE/.+)$'
+                  release_files='^(Cargo\.toml$|Cargo\.lock$|dist-workspace\.toml$|rust-toolchain(\.toml)?$|\.cargo/|\.github/build-setup\.yml$|\.github/workflows/|\.github/actions/)'
+
+                  # grep exits 1 when no line matches and 2 on an error, and an error keeps the default.
+                  if [[ -n $base ]] && files=$(git diff --name-only --no-renames "$base" HEAD) && [[ -n $files ]]; then
+                      echo "Changed files:"
+                      echo "$files"
+                      if [[ $EVENT == pull_request ]]; then
+                          if grep -vE "$docs" <<<"$files" > /dev/null; then
+                              :
+                          elif (($? == 1)); then
+                              code=false
+                          fi
+                      fi
+                      if grep -E "$release_files" <<<"$files" > /dev/null; then
+                          :
+                      elif (($? == 1)); then
+                          release=false
+                      fi
+                  else
+                      echo "Couldn't tell which files changed, so every check runs."
+                  fi
+
+                  echo "code=$code release=$release"
+                  echo "code=$code" >> "$GITHUB_OUTPUT"
+                  echo "release=$release" >> "$GITHUB_OUTPUT"
+
     fmt:
         name: Format
         runs-on: blacksmith-2vcpu-ubuntu-2604
@@ -26,13 +90,17 @@ jobs:
               with:
                   persist-credentials: false
 
-            - name: Install the latest stable Rust
-              run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update && rustup default stable
+            - uses: ./.github/actions/setup-rust
+              with:
+                  components: rustfmt
 
             - run: cargo fmt --check
 
     clippy:
         name: Clippy
+        needs: changes
+        # Runs unless the changes job found only docs, so a missing answer still runs it.
+        if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
         runs-on: blacksmith-4vcpu-ubuntu-2604
         permissions:
             contents: read
@@ -41,8 +109,9 @@ jobs:
               with:
                   persist-credentials: false
 
-            - name: Install the latest stable Rust
-              run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+            - uses: ./.github/actions/setup-rust
+              with:
+                  components: clippy
 
             # Only main saves the cache, so a pull request can't change what later runs restore.
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
@@ -53,6 +122,8 @@ jobs:
 
     test:
         name: Tests (${{ matrix.os }})
+        needs: changes
+        if: ${{ !cancelled() && needs.changes.outputs.code != 'false' }}
         strategy:
             fail-fast: false
             matrix:
@@ -65,8 +136,7 @@ jobs:
               with:
                   persist-credentials: false
 
-            - name: Install the latest stable Rust
-              run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+            - uses: ./.github/actions/setup-rust
 
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
               with:
@@ -80,13 +150,11 @@ jobs:
         permissions:
             contents: read
         outputs:
-            changed: ${{ steps.changes.outputs.changed }}
             matrix: ${{ steps.plan.outputs.matrix }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
-                  fetch-depth: 2
 
             # The build job repeats build-setup.yml's step, because a workflow can't include steps from a file.
             - name: Check the build sets up Rust as the release does
@@ -95,30 +163,6 @@ jobs:
                   build=$(yq -o=json -I=0 '.jobs.build.steps[] | select(.name == "Install the latest stable Rust")' .github/workflows/ci.yml)
                   [[ -n $release ]]
                   diff <(echo "$release") <(echo "$build")
-
-            # A pull request's checkout is a merge commit, so its first parent is main.
-            - id: changes
-              name: Find release changes
-              env:
-                  EVENT: ${{ github.event_name }}
-                  BEFORE: ${{ github.event.before }}
-              run: |
-                  base=HEAD^1
-                  if [[ $EVENT == push ]]; then
-                      base=$BEFORE
-                      if [[ $BEFORE =~ ^0+$ ]] || ! git fetch --quiet --depth=1 origin "$BEFORE"; then
-                          echo "changed=true" >> "$GITHUB_OUTPUT"
-                          exit 0
-                      fi
-                  fi
-                  pattern='^(Cargo\.toml$|Cargo\.lock$|dist-workspace\.toml$|rust-toolchain(\.toml)?$|\.cargo/|\.github/build-setup\.yml$|\.github/workflows/)'
-                  if ! files=$(git diff --name-only --no-renames "$base" HEAD); then
-                      echo "changed=true" >> "$GITHUB_OUTPUT"
-                  elif grep -qE "$pattern" <<<"$files"; then
-                      echo "changed=true" >> "$GITHUB_OUTPUT"
-                  else
-                      echo "changed=false" >> "$GITHUB_OUTPUT"
-                  fi
 
             - name: Install dist
               run: |
@@ -137,9 +181,9 @@ jobs:
 
     build:
         name: Release build (${{ join(matrix.targets, ', ') }})
-        needs: plan
-        # Builds unless the plan found no release changes, so a missing answer still builds.
-        if: needs.plan.outputs.changed != 'false'
+        needs: [changes, plan]
+        # Builds unless the changes job found no release changes, so a missing answer still builds.
+        if: ${{ !cancelled() && needs.plan.result == 'success' && needs.changes.outputs.release != 'false' }}
         strategy:
             fail-fast: false
             matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
@@ -177,18 +221,49 @@ jobs:
 
     checks:
         name: All checks
-        needs: [fmt, clippy, test, plan, build]
+        needs: [changes, fmt, clippy, test, plan, build]
         if: always()
         runs-on: blacksmith-2vcpu-ubuntu-2604
         permissions:
             actions: read
         steps:
-            - name: Fail if any check failed
+            # A check may be skipped only when the changes job ran and said it wasn't needed.
+            - name: Fail if any check failed or was skipped when it should have run
               env:
-                  RESULTS: ${{ join(needs.*.result, ' ') }}
+                  CHANGES: ${{ needs.changes.result }}
+                  CODE: ${{ needs.changes.outputs.code }}
+                  RELEASE: ${{ needs.changes.outputs.release }}
+                  FORMAT: ${{ needs.fmt.result }}
+                  CLIPPY: ${{ needs.clippy.result }}
+                  TESTS: ${{ needs.test.result }}
+                  PLAN: ${{ needs.plan.result }}
+                  BUILD: ${{ needs.build.result }}
               run: |
-                  echo "Results: $RESULTS"
-                  [[ ! $RESULTS =~ failure|cancelled ]]
+                  code_optional=false
+                  release_optional=false
+                  if [[ $CHANGES == success && $CODE == false ]]; then
+                      code_optional=true
+                  fi
+                  if [[ $CHANGES == success && $RELEASE == false ]]; then
+                      release_optional=true
+                  fi
+
+                  failed=false
+                  check() {
+                      local name=$1 result=$2 optional=$3
+                      echo "$name: $result"
+                      if [[ $result != success && ! ($result == skipped && $optional == true) ]]; then
+                          echo "::error::$name: $result, but it had to succeed."
+                          failed=true
+                      fi
+                  }
+                  check Changes "$CHANGES" false
+                  check Format "$FORMAT" false
+                  check Clippy "$CLIPPY" "$code_optional"
+                  check Tests "$TESTS" "$code_optional"
+                  check "Release plan" "$PLAN" false
+                  check "Release build" "$BUILD" "$release_optional"
+                  [[ $failed == false ]]
 
             # A matrix job GitHub cancelled for want of a runner can still leave the matrix's result at success.
             - name: Fail if any job didn't succeed

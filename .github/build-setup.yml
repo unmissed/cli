@@ -1,0 +1,4 @@
+# Steps dist runs in each build job before `dist build`.
+# Runner images can ship a Rust older than the CLI's rust-version.
+- name: Install the latest stable Rust
+  run: rustup update stable --no-self-update && rustup default stable

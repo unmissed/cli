@@ -1,0 +1,17 @@
+name: Feature request
+description: Suggest something that would make the CLI more useful.
+labels: [enhancement]
+body:
+    - type: textarea
+      id: problem
+      attributes:
+          label: What's the problem?
+          description: What were you trying to do, and what got in the way?
+      validations:
+          required: true
+    - type: textarea
+      id: solution
+      attributes:
+          label: What would solve it?
+      validations:
+          required: true

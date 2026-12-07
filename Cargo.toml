@@ -5,8 +5,8 @@ edition = "2024"
 rust-version = "1.99"
 description = "Unmissed from your terminal: send webhooks to your app, find and resend them, and set up sources."
 license = "MIT"
-repository = "https://github.com/unmissed/unmissed"
-homepage = "https://unmissed.dev"
+repository = "https://github.com/unmissed/cli"
+homepage = "https://unmissed.dev/docs/cli"
 publish = false
 
 [[bin]]

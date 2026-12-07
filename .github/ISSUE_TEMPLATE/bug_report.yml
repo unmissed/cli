@@ -1,0 +1,53 @@
+name: Bug report
+description: Something in the CLI doesn't work the way it should.
+labels: [bug]
+body:
+    - type: markdown
+      attributes:
+          value: Found a security problem? Don't post it here. Follow [SECURITY.md](https://github.com/unmissed/cli/blob/main/SECURITY.md) instead.
+    - type: input
+      id: version
+      attributes:
+          label: CLI version
+          description: What `unmissed --version` prints.
+          placeholder: unmissed 0.3.0
+      validations:
+          required: true
+    - type: dropdown
+      id: install
+      attributes:
+          label: How did you install it?
+          options:
+              - Homebrew
+              - Install script
+              - From a release download
+              - From source
+      validations:
+          required: true
+    - type: input
+      id: os
+      attributes:
+          label: Operating system
+          placeholder: macOS 26, Ubuntu 24.04
+      validations:
+          required: true
+    - type: textarea
+      id: command
+      attributes:
+          label: The command you ran
+          render: sh
+      validations:
+          required: true
+    - type: textarea
+      id: what-happened
+      attributes:
+          label: What happened?
+          description: Paste the output. Remove tokens, secrets and anything else you don't want public first.
+      validations:
+          required: true
+    - type: textarea
+      id: expected
+      attributes:
+          label: What did you expect to happen?
+      validations:
+          required: true

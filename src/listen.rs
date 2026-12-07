@@ -59,10 +59,7 @@ pub fn run(api: &Api, wanted: Option<&str>, forward: &str) -> Result<(), String>
     listen(api, &source, forward)
 }
 
-const OLDER_SERVER: &str =
-    "Your Unmissed server is older than this CLI. Update the server: https://unmissed.dev/docs/upgrade";
-
-/// The sources' IDs and names. A server from before prefixed IDs answers with numbers.
+/// The sources' IDs and names.
 pub fn sources(api: &Api) -> Result<Vec<Source>, String> {
     let list = match api.send(&Call::get("/api/v1/sources")) {
         Ok(list) => list,
@@ -74,13 +71,6 @@ pub fn sources(api: &Api) -> Result<Vec<Source>, String> {
         }
         Err(failure) => return Err(failure.message),
     };
-    if list
-        .as_array()
-        .is_some_and(|sources| sources.iter().any(|source| source["id"].is_number()))
-    {
-        return Err(OLDER_SERVER.to_owned());
-    }
-
     serde_json::from_value(list).map_err(|_| {
         format!(
             "{} didn't answer like an Unmissed server. Check the address.",
@@ -401,7 +391,7 @@ mod tests {
             auth: Auth::Token("unm_test".into()),
         };
 
-        assert_eq!(super::sources(&api(&numbered)).unwrap_err(), OLDER_SERVER);
+        assert_eq!(super::sources(&api(&numbered)).unwrap_err(), crate::api::OLDER_SERVER);
         assert!(super::sources(&api(&before_v1)).unwrap_err().ends_with(
             "has no Unmissed API. Check the address, or update the server: https://unmissed.dev/docs/upgrade"
         ));

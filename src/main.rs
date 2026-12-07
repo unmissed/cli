@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
-use crate::api::{Api, Auth, Call};
+use crate::api::{Api, Auth, Call, OLDER_SERVER};
 use crate::auth::Store;
 use crate::output::{Output, or_dash};
 
@@ -170,7 +170,11 @@ fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Outp
         server: server.clone(),
         auth: Auth::SignIn(store.clone()),
     };
-    let me = api.send(&Call::get("/api/v1/me")).ok();
+    let me = match api.send(&Call::get("/api/v1/me")) {
+        Ok(me) => Some(me),
+        Err(failure) if failure.message == OLDER_SERVER => return Err(failure.message),
+        Err(_) => None,
+    };
     if out.json {
         out.print_json(&json!({ "server": server, "scope": sign_in.scope, "me": me }));
         return Ok(());

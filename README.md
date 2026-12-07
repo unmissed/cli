@@ -99,7 +99,7 @@ unmissed destinations list
 
 ## For scripts and agents
 
-Add `--json` to any command but `listen` for the server's JSON instead of text. With `--json`, commands that would ask first need `--yes`. Errors go to stderr with a plain reason and what to do next, and the exit code is 1.
+Add `--json` to any command but `listen` for JSON instead of text. Where a command shows what the server returned, the JSON is the server's, unchanged. With `--json`, commands that would ask first need `--yes`. When a command fails, the error goes to stderr with a plain reason and what to do next, and the exit code is 1. A mistyped command or option exits with 2.
 
 Run `unmissed --help`, or `--help` after any command, for every option.
 

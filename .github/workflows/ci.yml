@@ -91,8 +91,10 @@ jobs:
             # The build job repeats build-setup.yml's step, because a workflow can't include steps from a file.
             - name: Check the build sets up Rust as the release does
               run: |
-                  diff <(yq -o=json -I=0 '.[]' .github/build-setup.yml) \
-                      <(yq -o=json -I=0 '.jobs.build.steps[] | select(.name == "Install the latest stable Rust")' .github/workflows/ci.yml)
+                  release=$(yq -o=json -I=0 '.[]' .github/build-setup.yml)
+                  build=$(yq -o=json -I=0 '.jobs.build.steps[] | select(.name == "Install the latest stable Rust")' .github/workflows/ci.yml)
+                  [[ -n $release ]]
+                  diff <(echo "$release") <(echo "$build")
 
             # A pull request's checkout is a merge commit, so its first parent is main.
             - id: changes
@@ -136,7 +138,8 @@ jobs:
     build:
         name: Release build (${{ join(matrix.targets, ', ') }})
         needs: plan
-        if: needs.plan.outputs.changed == 'true'
+        # Builds unless the plan found no release changes, so a missing answer still builds.
+        if: needs.plan.outputs.changed != 'false'
         strategy:
             fail-fast: false
             matrix: ${{ fromJson(needs.plan.outputs.matrix) }}

@@ -37,8 +37,8 @@ Pushing a tag like `v0.3.1` builds the CLI for macOS and Linux with dist, publis
 ## Conventions
 
 - The CLI works against the server's API, so a change that needs the server to change too lands in the server first, then here.
-- Every error says what went wrong and what to do next. Errors go to stderr and exit with code 1.
-- Every command but `listen` takes `--json`. Keep the JSON the server's own, so scripts can rely on it.
+- Every error says what went wrong and what to do next. A command that fails writes its error to stderr and exits with code 1.
+- Every command but `listen` takes `--json`. Where a command shows what the server returned, print the server's JSON unchanged, so scripts can rely on it.
 - Write plain, direct Rust. Comments explain a non-obvious why, never what the code does.
 - Test behaviour through the commands, against `src/test_server.rs`, rather than with throwaway scripts.
 

@@ -4,7 +4,7 @@ on:
     pull_request:
         branches: [main]
     push:
-        branches: [main]
+        branches: [main, chore/faster-ci] # TEMPORARY: proof runs
 
 concurrency:
     group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -39,7 +39,13 @@ jobs:
               env:
                   EVENT: ${{ github.event_name }}
                   BEFORE: ${{ github.event.before }}
+                  REF: ${{ github.ref }}
               run: |
+                  # TEMPORARY: treat a push to chore/faster-ci like a pull request, diffing against the previous push.
+                  pr_like=false
+                  if [[ $EVENT == pull_request || $REF == refs/heads/chore/faster-ci ]]; then
+                      pr_like=true
+                  fi
                   code=true
                   release=true
                   base=
@@ -60,7 +66,7 @@ jobs:
                   if [[ -n $base ]] && files=$(git diff --name-only --no-renames "$base" HEAD) && [[ -n $files ]]; then
                       echo "Changed files:"
                       echo "$files"
-                      if [[ $EVENT == pull_request ]]; then
+                      if [[ $pr_like == true ]]; then
                           if grep -vE "$docs" <<<"$files" > /dev/null; then
                               :
                           elif (($? == 1)); then
@@ -90,6 +96,11 @@ jobs:
               with:
                   persist-credentials: false
 
+            - uses: ./.github/actions/setup-rust
+              with:
+                  components: rustfmt
+
+            # TEMPORARY: times the path that keeps the Rust the step above left.
             - uses: ./.github/actions/setup-rust
               with:
                   components: rustfmt
@@ -136,6 +147,9 @@ jobs:
               with:
                   persist-credentials: false
 
+            - uses: ./.github/actions/setup-rust
+
+            # TEMPORARY: times the path that keeps the Rust the step above left.
             - uses: ./.github/actions/setup-rust
 
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

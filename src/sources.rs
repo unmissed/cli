@@ -6,8 +6,8 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 
 use crate::api::{Api, Call};
-use crate::listen;
 use crate::output::{Output, clean, or_dash, table};
+use crate::{ids, listen};
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -15,7 +15,7 @@ pub enum Command {
     List,
     /// Show a source's settings and where it sends webhooks.
     Show {
-        /// The source's name or id.
+        /// The source's name or ID.
         source: String,
     },
     /// Add a source and get the receiving URL to give its sender.
@@ -25,7 +25,7 @@ pub enum Command {
     Update(UpdateArgs),
     /// Delete a source and every webhook it received.
     Delete {
-        /// The source's name or id.
+        /// The source's name or ID.
         source: String,
         /// Delete without asking first.
         #[arg(long, short)]
@@ -37,10 +37,10 @@ pub enum Command {
     Filter(FilterArgs),
     /// Stop a source's webhooks going to a destination.
     Disconnect {
-        /// The source's name or id.
+        /// The source's name or ID.
         source: String,
-        /// The destination's id.
-        destination: i64,
+        /// The destination's ID, like dst_….
+        destination: String,
     },
 }
 
@@ -57,7 +57,7 @@ pub struct CreateArgs {
 
 #[derive(Args)]
 pub struct UpdateArgs {
-    /// The source's name or id.
+    /// The source's name or ID.
     source: String,
     /// A new name.
     #[arg(long)]
@@ -95,20 +95,20 @@ pub struct Settings {
 
 #[derive(Args)]
 pub struct ConnectArgs {
-    /// The source's name or id.
+    /// The source's name or ID.
     source: String,
-    /// The destination's id.
-    destination: i64,
+    /// The destination's ID, like dst_….
+    destination: String,
     #[command(flatten)]
     filter: Filter,
 }
 
 #[derive(Args)]
 pub struct FilterArgs {
-    /// The source's name or id.
+    /// The source's name or ID.
     source: String,
-    /// The destination's id.
-    destination: i64,
+    /// The destination's ID, like dst_….
+    destination: String,
     #[command(flatten)]
     filter: Filter,
     /// Send every webhook, removing the filter.
@@ -138,22 +138,17 @@ pub fn run(api: &Api, command: Command, out: &mut Output) -> Result<(), String> 
         Command::Delete { source, yes } => delete(api, &source, yes, out),
         Command::Connect(args) => connect(api, args, out),
         Command::Filter(args) => filter(api, args, out),
-        Command::Disconnect { source, destination } => disconnect(api, &source, destination, out),
+        Command::Disconnect { source, destination } => disconnect(api, &source, &destination, out),
     }
 }
 
-/// The source's id and what to call it, from its name or id.
-fn find(api: &Api, wanted: &str) -> Result<(i64, String), String> {
-    if let Ok(id) = wanted.trim_start_matches('#').parse::<i64>() {
-        return Ok((id, format!("source #{id}")));
+/// The source's ID and what to call it, from its name or ID.
+fn find(api: &Api, wanted: &str) -> Result<(String, String), String> {
+    if ids::is_any(wanted) {
+        ids::check(wanted, ids::SOURCE)?;
+        return Ok((wanted.to_owned(), format!("source {wanted}")));
     }
-    let list: Vec<listen::Source> = serde_json::from_value(api.send(&Call::get("/api/v1/sources"))?).map_err(|_| {
-        format!(
-            "{} didn't answer like an Unmissed server. Check the address.",
-            api.server
-        )
-    })?;
-    let source = listen::pick(&list, Some(wanted))?;
+    let source = listen::pick(&listen::sources(api)?, Some(wanted))?;
 
     Ok((source.id, clean(&source.name)))
 }
@@ -174,7 +169,7 @@ fn list(api: &Api, out: &mut Output) -> Result<(), String> {
         .iter()
         .map(|source| {
             vec![
-                source["id"].to_string(),
+                or_dash(&source["id"]),
                 or_dash(&source["name"]),
                 sends_to(&source["destinations"]),
                 or_dash(&source["receiving_url"]),
@@ -191,7 +186,7 @@ fn sends_to(destinations: &Value) -> String {
         .as_array()
         .into_iter()
         .flatten()
-        .map(|destination| format!("#{}", destination["id"]))
+        .map(|destination| or_dash(&destination["id"]))
         .collect();
 
     if ids.is_empty() {
@@ -214,7 +209,7 @@ fn show(api: &Api, wanted: &str, out: &mut Output) -> Result<(), String> {
 }
 
 fn describe(source: &Value, out: &mut Output) {
-    out.line(format!("{} (#{})", or_dash(&source["name"]), source["id"]));
+    out.line(format!("{} ({})", or_dash(&source["name"]), or_dash(&source["id"])));
     out.line(format!(
         "Receiving URL  {}",
         source["receiving_url"]
@@ -257,15 +252,15 @@ fn describe(source: &Value, out: &mut Output) {
     if destinations.is_empty() {
         out.line(format!(
             "Sends to       nowhere yet, so its webhooks are held. Connect a destination with `unmissed sources connect {} <destination>`.",
-            source["id"]
+            or_dash(&source["id"])
         ));
         return;
     }
     out.line("Sends to");
     for destination in &destinations {
         out.line(format!(
-            "  #{} {}  {}",
-            destination["id"],
+            "  {} {}  {}",
+            or_dash(&destination["id"]),
             or_dash(&destination["url"]),
             filter_words(destination)
         ));
@@ -312,13 +307,13 @@ fn create(api: &Api, args: CreateArgs, out: &mut Output) -> Result<(), String> {
         .and_then(|destinations| destinations.first())
     {
         Some(destination) => out.line(format!(
-            "Its webhooks go to destination #{} ({}).",
-            destination["id"],
+            "Its webhooks go to destination {} ({}).",
+            or_dash(&destination["id"]),
             or_dash(&destination["url"])
         )),
         None => out.line(format!(
             "Its webhooks are held until you connect a destination: unmissed sources connect {} <destination>",
-            source["id"]
+            or_dash(&source["id"])
         )),
     }
 
@@ -455,6 +450,7 @@ impl Filter {
 }
 
 fn connect(api: &Api, args: ConnectArgs, out: &mut Output) -> Result<(), String> {
+    ids::check(&args.destination, ids::DESTINATION)?;
     let (id, name) = find(api, &args.source)?;
     let mut body = args.filter.body();
     body.insert("destination_id".into(), json!(args.destination));
@@ -462,14 +458,14 @@ fn connect(api: &Api, args: ConnectArgs, out: &mut Output) -> Result<(), String>
     let connection = api.send(
         &Call::post(format!("/api/v1/sources/{id}/destinations"))
             .json(Value::Object(body))
-            .about(format!("{name} or destination #{}", args.destination))
+            .about(format!("{name} or destination {}", args.destination))
             .arguments(&["destination_id"]),
     )?;
     if out.json {
         out.print_json(&connection);
     } else {
         out.line(format!(
-            "{name} now sends {} to destination #{}.",
+            "{name} now sends {} to destination {}.",
             filter_words(&connection),
             args.destination
         ));
@@ -479,6 +475,7 @@ fn connect(api: &Api, args: ConnectArgs, out: &mut Output) -> Result<(), String>
 }
 
 fn filter(api: &Api, args: FilterArgs, out: &mut Output) -> Result<(), String> {
+    ids::check(&args.destination, ids::DESTINATION)?;
     let mut body = args.filter.body();
     if args.every {
         body.insert("filter_values".into(), Value::Null);
@@ -491,13 +488,13 @@ fn filter(api: &Api, args: FilterArgs, out: &mut Output) -> Result<(), String> {
     let connection = api.send(
         &Call::patch(format!("/api/v1/sources/{id}/destinations/{}", args.destination))
             .json(Value::Object(body))
-            .about(format!("connection from {name} to destination #{}", args.destination)),
+            .about(format!("connection from {name} to destination {}", args.destination)),
     )?;
     if out.json {
         out.print_json(&connection);
     } else {
         out.line(format!(
-            "{name} now sends {} to destination #{}.",
+            "{name} now sends {} to destination {}.",
             filter_words(&connection),
             args.destination
         ));
@@ -506,11 +503,12 @@ fn filter(api: &Api, args: FilterArgs, out: &mut Output) -> Result<(), String> {
     Ok(())
 }
 
-fn disconnect(api: &Api, wanted: &str, destination: i64, out: &mut Output) -> Result<(), String> {
+fn disconnect(api: &Api, wanted: &str, destination: &str, out: &mut Output) -> Result<(), String> {
+    ids::check(destination, ids::DESTINATION)?;
     let (id, name) = find(api, wanted)?;
     let disconnected = api.send(
         &Call::delete(format!("/api/v1/sources/{id}/destinations/{destination}"))
-            .about(format!("connection from {name} to destination #{destination}")),
+            .about(format!("connection from {name} to destination {destination}")),
     )?;
     if out.json {
         out.print_json(&disconnected);
@@ -528,6 +526,10 @@ mod tests {
     use crate::output::testing::{captured, text};
     use crate::test_server::{Reply, TestServer};
 
+    const STRIPE: &str = "src_01m8qtdwp0f6z8p94yf18m8tf0";
+    const BILLING: &str = "dst_01m8qtdxn8fej9xaw69mkc37sz";
+    const ORDERS: &str = "dst_01m8qtdyk4g2bm7v1p0xq9e3hn";
+
     fn api(server: &TestServer) -> Api {
         Api {
             server: server.url.clone(),
@@ -537,30 +539,32 @@ mod tests {
 
     fn stripe() -> Value {
         json!({
-            "id": 1, "name": "Stripe", "receiving_url": "https://hooks.example.com/in/abc",
+            "id": STRIPE, "name": "Stripe", "receiving_url": "https://hooks.example.com/in/abc",
             "signature_scheme": "stripe", "has_signing_secret": false, "signing_secret_unreadable": false,
             "signatures_unchecked": true, "signature_header": null, "dedupe_by": "id", "dedupe_on": "body",
             "dedupe_field": "id", "retention_days": 30,
-            "destinations": [{"id": 3, "url": "https://app.example.com/…", "filter_on": "body", "filter_field": "type", "filter_values": "invoice.*"}],
+            "destinations": [{"id": BILLING, "url": "https://app.example.com/…", "filter_on": "body", "filter_field": "type", "filter_values": "invoice.*"}],
             "created_at": "2026-12-05T12:00:00Z", "updated_at": "2026-12-05T12:00:00Z"
         })
     }
 
     fn server() -> TestServer {
-        TestServer::start(|request| match (request.method.as_str(), request.path.as_str()) {
+        let one = format!("/api/v1/sources/{STRIPE}");
+        let destinations = format!("/api/v1/sources/{STRIPE}/destinations");
+        TestServer::start(move |request| match (request.method.as_str(), request.path.as_str()) {
             ("GET", "/api/v1/sources") => Reply::json(200, json!([stripe()])),
-            ("GET", "/api/v1/sources/1") | ("PATCH", "/api/v1/sources/1") => Reply::json(200, stripe()),
+            ("GET" | "PATCH", path) if path == one => Reply::json(200, stripe()),
             ("POST", "/api/v1/sources") => Reply::json(
                 422,
                 json!({"message": "You already have a source with that name.", "errors": {"name": ["You already have a source with that name."]}}),
             ),
-            ("DELETE", "/api/v1/sources/1") => Reply::json(
+            ("DELETE", path) if path == one => Reply::json(
                 200,
-                json!({"deleted": {"source": {"id": 1, "name": "Stripe"}, "webhooks": 12, "disconnected_destination_ids": [3]}, "message": "Deleted Stripe and its 12 webhooks. Its destination stays."}),
+                json!({"deleted": {"source": {"id": STRIPE, "name": "Stripe"}, "webhooks": 12, "disconnected_destination_ids": [BILLING]}, "message": "Deleted Stripe and its 12 webhooks. Its destination stays."}),
             ),
-            ("POST", "/api/v1/sources/1/destinations") => Reply::json(
+            ("POST", path) if path == destinations => Reply::json(
                 201,
-                json!({"source_id": 1, "destination_id": 5, "filter_on": null, "filter_field": null, "filter_values": null}),
+                json!({"source_id": STRIPE, "destination_id": ORDERS, "filter_on": null, "filter_field": null, "filter_values": null}),
             ),
             _ => Reply::json(404, json!({"message": "Not Found"})),
         })
@@ -582,13 +586,15 @@ mod tests {
 
         assert_eq!(
             text(&printed),
-            "Stripe (#1)\n\
-             Receiving URL  https://hooks.example.com/in/abc\n\
-             Signatures     stripe check waiting for a secret, so webhooks get through unchecked. Set one with --signing-secret.\n\
-             Duplicates     dropped when the body id is the same\n\
-             Kept for       30 days\n\
-             Sends to\n\
-             \x20 #3 https://app.example.com/…  webhooks whose body type is invoice.*\n"
+            format!(
+                "Stripe ({STRIPE})\n\
+                 Receiving URL  https://hooks.example.com/in/abc\n\
+                 Signatures     stripe check waiting for a secret, so webhooks get through unchecked. Set one with --signing-secret.\n\
+                 Duplicates     dropped when the body id is the same\n\
+                 Kept for       30 days\n\
+                 Sends to\n\
+                 \x20 {BILLING} https://app.example.com/…  webhooks whose body type is invoice.*\n"
+            )
         );
     }
 
@@ -601,7 +607,10 @@ mod tests {
 
         assert_eq!(
             text(&printed),
-            "ID  NAME    SENDS TO  RECEIVING URL\n1   Stripe  #3        https://hooks.example.com/in/abc\n"
+            format!(
+                "ID                              NAME    SENDS TO                        RECEIVING URL\n\
+                 {STRIPE}  Stripe  {BILLING}  https://hooks.example.com/in/abc\n"
+            )
         );
     }
 
@@ -632,7 +641,7 @@ mod tests {
         run(
             &api(&server),
             Command::Update(UpdateArgs {
-                source: "1".into(),
+                source: STRIPE.into(),
                 name: None,
                 settings: Settings {
                     retention_days: Some("forever".into()),
@@ -644,7 +653,8 @@ mod tests {
         )
         .unwrap();
 
-        let sent: Value = serde_json::from_str(&server.requests_to("/api/v1/sources/1")[0].body).unwrap();
+        let sent: Value =
+            serde_json::from_str(&server.requests_to(&format!("/api/v1/sources/{STRIPE}"))[0].body).unwrap();
         assert_eq!(sent, json!({"retention_days": null, "dedupe_by": null}));
         assert_eq!(
             text(&printed),
@@ -699,7 +709,7 @@ mod tests {
             &api(&server),
             Command::Connect(ConnectArgs {
                 source: "Stripe".into(),
-                destination: 5,
+                destination: ORDERS.into(),
                 filter: Filter {
                     filter_on: None,
                     filter_field: None,
@@ -710,9 +720,14 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(text(&printed), "Stripe now sends every webhook to destination #5.\n");
-        let sent: Value = serde_json::from_str(&server.requests_to("/api/v1/sources/1/destinations")[0].body).unwrap();
-        assert_eq!(sent, json!({"destination_id": 5}));
+        assert_eq!(
+            text(&printed),
+            format!("Stripe now sends every webhook to destination {ORDERS}.\n")
+        );
+        let sent: Value =
+            serde_json::from_str(&server.requests_to(&format!("/api/v1/sources/{STRIPE}/destinations"))[0].body)
+                .unwrap();
+        assert_eq!(sent, json!({"destination_id": ORDERS}));
     }
 
     #[test]
@@ -729,6 +744,47 @@ mod tests {
         )
         .unwrap_err();
 
-        assert_eq!(error, "No source called Shopify. Your sources:\n     1  Stripe");
+        assert_eq!(
+            error,
+            format!("No source called Shopify. Your sources:\n  {STRIPE}  Stripe")
+        );
+    }
+
+    #[test]
+    fn an_id_of_another_kind_is_caught_before_asking_the_server() {
+        let server = server();
+        let (mut out, _, _) = captured(false, None);
+
+        let error = run(&api(&server), Command::Show { source: BILLING.into() }, &mut out).unwrap_err();
+        assert_eq!(error, "That's a destination ID. Pass a source ID, like src_…");
+
+        let error = run(
+            &api(&server),
+            Command::Disconnect {
+                source: "Stripe".into(),
+                destination: STRIPE.into(),
+            },
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(error, "That's a source ID. Pass a destination ID, like dst_…");
+
+        let error = run(
+            &api(&server),
+            Command::Connect(ConnectArgs {
+                source: "Stripe".into(),
+                destination: "5".into(),
+                filter: Filter {
+                    filter_on: None,
+                    filter_field: None,
+                    filter_values: None,
+                },
+            }),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(error, "That isn't a destination ID. Pass one like dst_…");
+
+        assert!(server.requests.lock().unwrap().is_empty());
     }
 }

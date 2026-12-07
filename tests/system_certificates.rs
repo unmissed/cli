@@ -37,7 +37,7 @@ fn me() -> impl Fn(&test_server::Request) -> Reply {
     |_| {
         Reply::json(
             200,
-            json!({"name": "Sam", "email": "sam@example.com", "role": "admin", "access": "full", "via": {"kind": "api_token", "id": 1, "name": "CI"}}),
+            json!({"name": "Sam", "email": "sam@example.com", "role": "admin", "access": "full", "via": {"kind": "api_token", "id": "tok_01m8qtdwp0f6z8p94yf18m8tf0", "name": "CI"}}),
         )
     }
 }

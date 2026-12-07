@@ -28,7 +28,7 @@ pub struct Call {
     path: String,
     query: Vec<(String, String)>,
     body: Option<Value>,
-    /// What the path names, like "webhook #42", for when it isn't found.
+    /// What the path names, like "webhook wh_…", for when it isn't found.
     thing: Option<String>,
     /// Fields given as arguments rather than flags, so a `422` names them as such.
     arguments: &'static [&'static str],
@@ -198,7 +198,10 @@ impl Api {
             .uri(url.as_str())
             .header("authorization", format!("Bearer {token}"))
             .header("accept", "application/json")
-            .header("user-agent", concat!("unmissed-cli/", env!("CARGO_PKG_VERSION")));
+            .header("user-agent", concat!("unmissed-cli/", env!("CARGO_PKG_VERSION")))
+            // Servers turn away a CLI without it, since one from before prefixed IDs would fail
+            // on every answer.
+            .header("unmissed-ids", "prefixed");
         let body = match &call.body {
             Some(body) => {
                 request = request.header("content-type", "application/json");
@@ -322,7 +325,7 @@ mod tests {
                     r#"Bearer error="insufficient_scope", scope="write""#,
                 )
             },
-            Call::post("/api/v1/webhooks/1/resends"),
+            Call::post("/api/v1/webhooks/wh_01m8tg8fsmeegv9dm2v41zzgs0/resends"),
         );
         assert!(
             read_only.starts_with("You signed in with read-only access. Run `unmissed login http://127.0.0.1:"),
@@ -354,9 +357,12 @@ mod tests {
 
         let missing = failure(
             || Reply::json(404, json!({"message": "Not Found"})),
-            Call::get("/api/v1/webhooks/42").about("webhook #42"),
+            Call::get("/api/v1/webhooks/wh_01m8tg8fsmeegv9dm2v41zzgs0").about("webhook wh_01m8tg8fsmeegv9dm2v41zzgs0"),
         );
-        assert_eq!(missing, "There's no webhook #42. It may have been deleted.");
+        assert_eq!(
+            missing,
+            "There's no webhook wh_01m8tg8fsmeegv9dm2v41zzgs0. It may have been deleted."
+        );
 
         let conflict = failure(
             || {
@@ -365,7 +371,7 @@ mod tests {
                     json!({"message": "A source still sends here. Disconnect every source first, then delete it."}),
                 )
             },
-            Call::delete("/api/v1/destinations/3"),
+            Call::delete("/api/v1/destinations/dst_01m8qtdxn8fej9xaw69mkc37sz"),
         );
         assert_eq!(
             conflict,
@@ -414,6 +420,34 @@ mod tests {
         assert!(
             token.starts_with("That token doesn't work. Create a new one on the CLI page of"),
             "{token}"
+        );
+    }
+
+    #[test]
+    fn every_request_says_it_reads_prefixed_ids() {
+        let server = TestServer::start(|_| Reply::json(200, json!({})));
+
+        api(&server).send(&Call::get("/api/v1/me")).unwrap();
+
+        let request = &server.requests_to("/api/v1/me")[0];
+        assert_eq!(request.headers["unmissed-ids"], "prefixed");
+        assert!(request.headers["user-agent"].starts_with("unmissed-cli/"));
+    }
+
+    #[test]
+    fn an_old_cli_is_told_to_update() {
+        let message = failure(
+            || {
+                Reply::json(
+                    426,
+                    json!({"message": "Update the Unmissed CLI to use this server: brew upgrade unmissed, or run the install script again."}),
+                )
+            },
+            Call::get("/api/v1/me"),
+        );
+        assert_eq!(
+            message,
+            "Update the Unmissed CLI to use this server: brew upgrade unmissed, or run the install script again."
         );
     }
 

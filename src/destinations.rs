@@ -4,6 +4,7 @@ use clap::{Args, Subcommand};
 use serde_json::{Map, Value, json};
 
 use crate::api::{Api, Call};
+use crate::ids;
 use crate::output::{Output, clean, or_dash, table};
 
 #[derive(Subcommand)]
@@ -12,8 +13,8 @@ pub enum Command {
     List,
     /// Show a destination and the sources sending to it.
     Show {
-        /// The destination's id.
-        destination: i64,
+        /// The destination's ID, like dst_….
+        destination: String,
     },
     /// Add a destination. Then connect sources to it with `unmissed sources connect`.
     Create(CreateArgs),
@@ -22,8 +23,8 @@ pub enum Command {
     Update(UpdateArgs),
     /// Delete a destination no source sends to, with its delivery history.
     Delete {
-        /// The destination's id.
-        destination: i64,
+        /// The destination's ID, like dst_….
+        destination: String,
         /// Delete without asking first.
         #[arg(long, short)]
         yes: bool,
@@ -44,8 +45,8 @@ pub struct CreateArgs {
 
 #[derive(Args)]
 pub struct UpdateArgs {
-    /// The destination's id.
-    destination: i64,
+    /// The destination's ID, like dst_….
+    destination: String,
     /// A new URL. Webhooks held while it was down go there right away.
     #[arg(long)]
     url: Option<String>,
@@ -60,10 +61,10 @@ pub struct UpdateArgs {
 pub fn run(api: &Api, command: Command, out: &mut Output) -> Result<(), String> {
     match command {
         Command::List => list(api, out),
-        Command::Show { destination } => show(api, destination, out),
+        Command::Show { destination } => show(api, &destination, out),
         Command::Create(args) => create(api, args, out),
         Command::Update(args) => update(api, args, out),
-        Command::Delete { destination, yes } => delete(api, destination, yes, out),
+        Command::Delete { destination, yes } => delete(api, &destination, yes, out),
     }
 }
 
@@ -83,7 +84,7 @@ fn list(api: &Api, out: &mut Output) -> Result<(), String> {
         .iter()
         .map(|destination| {
             vec![
-                destination["id"].to_string(),
+                or_dash(&destination["id"]),
                 or_dash(&destination["url"]),
                 rate(destination),
                 sources(destination),
@@ -125,14 +126,15 @@ fn state(destination: &Value, out: &Output) -> String {
     }
 }
 
-fn show(api: &Api, id: i64, out: &mut Output) -> Result<(), String> {
-    let destination = api.send(&Call::get(format!("/api/v1/destinations/{id}")).about(format!("destination #{id}")))?;
+fn show(api: &Api, id: &str, out: &mut Output) -> Result<(), String> {
+    ids::check(id, ids::DESTINATION)?;
+    let destination = api.send(&Call::get(format!("/api/v1/destinations/{id}")).about(format!("destination {id}")))?;
     if out.json {
         out.print_json(&destination);
         return Ok(());
     }
 
-    out.line(format!("Destination #{id}"));
+    out.line(format!("Destination {id}"));
     out.line(format!("URL             {}", or_dash(&destination["url"])));
     out.line(format!("Rate limit      {}", rate(&destination)));
     out.line(format!("State           {}", state(&destination, out)));
@@ -160,7 +162,11 @@ fn show(api: &Api, id: i64, out: &mut Output) -> Result<(), String> {
                     clean(values)
                 ),
             };
-            out.line(format!("  {} (#{})  {filter}", or_dash(&source["name"]), source["id"]));
+            out.line(format!(
+                "  {} ({})  {filter}",
+                or_dash(&source["name"]),
+                or_dash(&source["id"])
+            ));
         }
     }
 
@@ -188,10 +194,10 @@ fn create(api: &Api, args: CreateArgs, out: &mut Output) -> Result<(), String> {
     }
 
     out.line(format!(
-        "Created destination #{} ({}). Send a source's webhooks there with `unmissed sources connect <source> {}`.",
-        destination["id"],
+        "Created destination {} ({}). Send a source's webhooks there with `unmissed sources connect <source> {}`.",
+        or_dash(&destination["id"]),
         or_dash(&destination["url"]),
-        destination["id"]
+        or_dash(&destination["id"])
     ));
 
     Ok(())
@@ -199,6 +205,7 @@ fn create(api: &Api, args: CreateArgs, out: &mut Output) -> Result<(), String> {
 
 fn update(api: &Api, args: UpdateArgs, out: &mut Output) -> Result<(), String> {
     let id = args.destination;
+    ids::check(&id, ids::DESTINATION)?;
     let mut body = Map::new();
     if let Some(url) = args.url {
         body.insert("url".into(), json!(url));
@@ -221,27 +228,28 @@ fn update(api: &Api, args: UpdateArgs, out: &mut Output) -> Result<(), String> {
     let destination = api.send(
         &Call::patch(format!("/api/v1/destinations/{id}"))
             .json(Value::Object(body))
-            .about(format!("destination #{id}")),
+            .about(format!("destination {id}")),
     )?;
     if out.json {
         out.print_json(&destination);
     } else {
-        out.line(format!("Saved destination #{id}."));
+        out.line(format!("Saved destination {id}."));
     }
 
     Ok(())
 }
 
-fn delete(api: &Api, id: i64, yes: bool, out: &mut Output) -> Result<(), String> {
+fn delete(api: &Api, id: &str, yes: bool, out: &mut Output) -> Result<(), String> {
+    ids::check(id, ids::DESTINATION)?;
     if !out.confirm(
-        &format!("Delete destination #{id} and its delivery history? This can't be undone."),
+        &format!("Delete destination {id} and its delivery history? This can't be undone."),
         yes,
     )? {
         out.line("Nothing was deleted.");
         return Ok(());
     }
 
-    let deleted = api.send(&Call::delete(format!("/api/v1/destinations/{id}")).about(format!("destination #{id}")))?;
+    let deleted = api.send(&Call::delete(format!("/api/v1/destinations/{id}")).about(format!("destination {id}")))?;
     if out.json {
         out.print_json(&deleted);
     } else {
@@ -258,6 +266,8 @@ mod tests {
     use crate::output::testing::{captured, text};
     use crate::test_server::{Reply, TestServer};
 
+    const BILLING: &str = "dst_01m8qtdxn8fej9xaw69mkc37sz";
+
     fn api(server: &TestServer) -> Api {
         Api {
             server: server.url.clone(),
@@ -271,9 +281,9 @@ mod tests {
             Reply::json(
                 200,
                 json!([{
-                    "id": 3, "url": "https://app.example.com/…", "rate_limit": 10, "rate_limit_per": "second",
+                    "id": BILLING, "url": "https://app.example.com/…", "rate_limit": 10, "rate_limit_per": "second",
                     "down_since": "2026-12-05T12:00:00Z", "last_delivered_at": null,
-                    "sources": [{"id": 1, "name": "Stripe", "filter_on": null, "filter_field": null, "filter_values": null}],
+                    "sources": [{"id": "src_01m8qtdwp0f6z8p94yf18m8tf0", "name": "Stripe", "filter_on": null, "filter_field": null, "filter_values": null}],
                     "created_at": "2026-12-05T12:00:00Z", "updated_at": "2026-12-05T12:00:00Z"
                 }]),
             )
@@ -284,8 +294,10 @@ mod tests {
 
         assert_eq!(
             text(&printed),
-            "ID  URL                        RATE LIMIT  SOURCES  STATE\n\
-             3   https://app.example.com/…  10/second   Stripe   down since 2026-12-05 12:00:00, webhooks held\n"
+            format!(
+                "ID                              URL                        RATE LIMIT  SOURCES  STATE\n\
+                 {BILLING}  https://app.example.com/…  10/second   Stripe   down since 2026-12-05 12:00:00, webhooks held\n"
+            )
         );
     }
 
@@ -302,7 +314,7 @@ mod tests {
         let error = run(
             &api(&server),
             Command::Delete {
-                destination: 3,
+                destination: BILLING.into(),
                 yes: true,
             },
             &mut out,
@@ -317,13 +329,13 @@ mod tests {
 
     #[test]
     fn removing_a_rate_limit_sends_null() {
-        let server = TestServer::start(|_| Reply::json(200, json!({"id": 3})));
+        let server = TestServer::start(|_| Reply::json(200, json!({"id": BILLING})));
         let (mut out, printed, _) = captured(false, None);
 
         run(
             &api(&server),
             Command::Update(UpdateArgs {
-                destination: 3,
+                destination: BILLING.into(),
                 url: None,
                 rate_limit: Some("none".into()),
                 rate_limit_per: None,
@@ -332,8 +344,29 @@ mod tests {
         )
         .unwrap();
 
-        let sent: Value = serde_json::from_str(&server.requests_to("/api/v1/destinations/3")[0].body).unwrap();
+        let sent: Value =
+            serde_json::from_str(&server.requests_to(&format!("/api/v1/destinations/{BILLING}"))[0].body).unwrap();
         assert_eq!(sent, json!({"rate_limit": null}));
-        assert_eq!(text(&printed), "Saved destination #3.\n");
+        assert_eq!(text(&printed), format!("Saved destination {BILLING}.\n"));
+    }
+
+    #[test]
+    fn a_source_id_isnt_taken_for_a_destination() {
+        let server = TestServer::start(|_| Reply::json(200, json!({})));
+        let (mut out, _, asked) = captured(false, Some(true));
+
+        let error = run(
+            &api(&server),
+            Command::Delete {
+                destination: "src_01m8qtdwp0f6z8p94yf18m8tf0".into(),
+                yes: false,
+            },
+            &mut out,
+        )
+        .unwrap_err();
+
+        assert_eq!(error, "That's a source ID. Pass a destination ID, like dst_…");
+        assert!(asked.borrow().is_empty());
+        assert!(server.requests.lock().unwrap().is_empty());
     }
 }

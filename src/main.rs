@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod destinations;
 mod http;
+mod ids;
 mod listen;
 mod login;
 mod output;
@@ -54,7 +55,7 @@ enum Command {
     Whoami,
     /// Send every new webhook a source receives to a URL on your machine.
     Listen {
-        /// The source's name or id. Optional when you only have one.
+        /// The source's name or ID. Optional when you only have one.
         source: Option<String>,
         /// Where your app takes webhooks, like http://localhost:3000/webhooks.
         #[arg(long, short)]
@@ -296,7 +297,7 @@ mod tests {
         TestServer::start(move |_| {
             Reply::json(
                 200,
-                json!({"name": "Sam", "email": "sam@example.com", "role": role, "access": access, "via": {"kind": kind, "id": 1, "name": "My laptop"}}),
+                json!({"name": "Sam", "email": "sam@example.com", "role": role, "access": access, "via": {"kind": kind, "id": "tok_01m8qtdwp0f6z8p94yf18m8tf0", "name": "My laptop"}}),
             )
         })
     }

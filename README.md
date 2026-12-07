@@ -69,13 +69,15 @@ New webhooks from Stripe go to your app as they arrive, with the body exactly as
 ```sh
 unmissed webhooks list --status failed --since 1h
 unmissed webhooks list --source Stripe -q cus_123
-unmissed webhooks show 42           # add --full for the whole body
-unmissed webhooks failures          # what's failing, grouped by destination and response
-unmissed webhooks resend 42
+unmissed webhooks show wh_01m8tg8fsmeegv9dm2v41zzgs0     # add --full for the whole body
+unmissed webhooks failures                              # what's failing, grouped by destination and response
+unmissed webhooks resend wh_01m8tg8fsmeegv9dm2v41zzgs0
 unmissed webhooks resend --status failed --since 1h
 ```
 
 Resending many first counts what matches and asks before it sends. Add `--dry-run` to only count, or `--yes` to skip the question. The count stops at 100,000, so past that it means 100,000 or more. It keeps going past the server's 1,000-a-request cap until every match is resent.
+
+Every ID starts with what it's for: `src_` for a source, `dst_` for a destination and `wh_` for a webhook. Pass the wrong kind and the CLI says which kind it got before sending anything.
 
 ## Set up sources and destinations
 
@@ -85,9 +87,9 @@ unmissed sources create Stripe --forward-url https://app.example.com/webhooks --
 unmissed sources show Stripe
 unmissed sources update Stripe --retention-days 30
 unmissed destinations create https://app.example.com/billing
-unmissed sources connect Stripe 3 --filter-field type --filter-values "invoice.*"
-unmissed sources filter Stripe 3 --every
-unmissed sources disconnect Stripe 3
+unmissed sources connect Stripe dst_01m8qtdxn8fej9xaw69mkc37sz --filter-field type --filter-values "invoice.*"
+unmissed sources filter Stripe dst_01m8qtdxn8fej9xaw69mkc37sz --every
+unmissed sources disconnect Stripe dst_01m8qtdxn8fej9xaw69mkc37sz
 unmissed destinations list
 ```
 

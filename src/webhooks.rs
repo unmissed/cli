@@ -7,7 +7,11 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde_json::{Value, json};
 
 use crate::api::{Api, Call};
+use crate::ids;
 use crate::output::{Output, clean, count, or_dash, size, table, thousands};
+
+/// The lowest webhook ID there can be.
+const NO_WEBHOOK: &str = "wh_00000000000000000000000000";
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -15,8 +19,8 @@ pub enum Command {
     List(ListArgs),
     /// Show one webhook: its headers, body and every delivery.
     Show {
-        /// The webhook's id, like 42.
-        id: i64,
+        /// The webhook's ID, like wh_….
+        id: String,
         /// The whole body. Without it, the first 4 KB.
         #[arg(long)]
         full: bool,
@@ -26,7 +30,7 @@ pub enum Command {
         #[command(flatten)]
         filters: Filters,
     },
-    /// Resend one webhook by id, or many with --status and other filters.
+    /// Resend one webhook by ID, or many with --status and other filters.
     Resend(ResendArgs),
 }
 
@@ -57,12 +61,12 @@ impl Status {
 
 #[derive(Args)]
 pub struct Filters {
-    /// Only this source's webhooks, by name or id.
+    /// Only this source's webhooks, by name or ID.
     #[arg(long)]
     source: Option<String>,
-    /// Only webhooks sent to this destination, by id.
+    /// Only webhooks sent to this destination, by ID.
     #[arg(long)]
-    destination: Option<i64>,
+    destination: Option<String>,
     /// Only webhooks received since then: a time like 2026-12-05T09:00:00Z, or a span like 30m, 1h or 7d.
     #[arg(long)]
     since: Option<String>,
@@ -78,12 +82,12 @@ pub struct ListArgs {
     /// Only webhooks with this outcome.
     #[arg(long, value_enum)]
     status: Option<Status>,
-    /// Text in the body or headers, or an id like #42.
+    /// Text in the body or headers, or a webhook ID.
     #[arg(long, short = 'q')]
     search: Option<String>,
-    /// Only webhooks older than this id, for the next page.
+    /// Only webhooks older than this webhook ID, for the next page.
     #[arg(long)]
-    before: Option<i64>,
+    before: Option<String>,
     /// How many to list, up to 100.
     #[arg(long, default_value_t = 50)]
     limit: u32,
@@ -92,7 +96,7 @@ pub struct ListArgs {
 #[derive(Args)]
 pub struct ResendArgs {
     /// The webhook to resend. Leave it out to resend every webhook matching --status and the filters.
-    id: Option<i64>,
+    id: Option<String>,
     #[command(flatten)]
     filters: Filters,
     /// Which webhooks to resend, like failed.
@@ -101,9 +105,9 @@ pub struct ResendArgs {
     /// Text in the body or headers.
     #[arg(long, short = 'q')]
     search: Option<String>,
-    /// Only webhooks older than this id.
+    /// Only webhooks older than this webhook ID.
     #[arg(long)]
-    before: Option<i64>,
+    before: Option<String>,
     /// Count what would be resent, and stop.
     #[arg(long)]
     dry_run: bool,
@@ -115,31 +119,44 @@ pub struct ResendArgs {
 pub fn run(api: &Api, command: Command, out: &mut Output) -> Result<(), String> {
     match command {
         Command::List(args) => list(api, args, out),
-        Command::Show { id, full } => show(api, id, full, out),
+        Command::Show { id, full } => show(api, &id, full, out),
         Command::Failures { filters } => failures(api, filters, out),
-        Command::Resend(args) => match args.id {
-            Some(id) => resend_one(api, id, args, out),
+        Command::Resend(args) => match args.id.clone() {
+            Some(id) => resend_one(api, &id, args, out),
             None => resend_many(api, args, out),
         },
     }
 }
 
+/// Checks a `--before` webhook ID, when there is one.
+fn check_before(before: Option<&str>) -> Result<(), String> {
+    before.map_or(Ok(()), |before| ids::check(before, ids::WEBHOOK))
+}
+
 impl Filters {
+    fn check(&self) -> Result<(), String> {
+        self.destination
+            .as_deref()
+            .map_or(Ok(()), |destination| ids::check(destination, ids::DESTINATION))
+    }
+
     fn apply(&self, call: Call) -> Call {
         call.query("source", self.source.as_deref())
-            .query("destination", self.destination)
+            .query("destination", self.destination.as_deref())
             .query("since", self.since.as_deref())
             .query("until", self.until.as_deref())
     }
 }
 
 fn list(api: &Api, args: ListArgs, out: &mut Output) -> Result<(), String> {
+    args.filters.check()?;
+    check_before(args.before.as_deref())?;
     let call = args
         .filters
         .apply(Call::get("/api/v1/webhooks"))
         .query("status", args.status.map(Status::name))
         .query("q", args.search.as_deref())
-        .query("before", args.before)
+        .query("before", args.before.as_deref())
         .query("limit", Some(args.limit));
     let page = api.send(&call)?;
     if out.json {
@@ -167,7 +184,7 @@ fn list(api: &Api, args: ListArgs, out: &mut Output) -> Result<(), String> {
                 _ => or_dash(&webhook["status"]),
             };
             vec![
-                format!("#{}", webhook["id"]),
+                or_dash(&webhook["id"]),
                 out.time(webhook["created_at"].as_str().unwrap_or_default()),
                 or_dash(&webhook["source"]["name"]),
                 or_dash(&webhook["event_type"]),
@@ -185,24 +202,28 @@ fn list(api: &Api, args: ListArgs, out: &mut Output) -> Result<(), String> {
         &rows,
     ));
 
-    if let Some(next) = page["next_before"].as_i64() {
-        out.line(format!("\nThere are older ones. Add --before {next} to see them."));
+    if let Some(next) = page["next_before"].as_str() {
+        out.line(format!(
+            "\nThere are older ones. Add --before {} to see them.",
+            clean(next)
+        ));
     }
 
     Ok(())
 }
 
-fn show(api: &Api, id: i64, full: bool, out: &mut Output) -> Result<(), String> {
+fn show(api: &Api, id: &str, full: bool, out: &mut Output) -> Result<(), String> {
+    ids::check(id, ids::WEBHOOK)?;
     let call = Call::get(format!("/api/v1/webhooks/{id}"))
         .query("body", full.then_some("full"))
-        .about(format!("webhook #{id}"));
+        .about(format!("webhook {id}"));
     let webhook = api.send(&call)?;
     if out.json {
         out.print_json(&webhook);
         return Ok(());
     }
 
-    out.line(format!("Webhook #{id} from {}", or_dash(&webhook["source"]["name"])));
+    out.line(format!("Webhook {id} from {}", or_dash(&webhook["source"]["name"])));
     out.line(format!(
         "Received  {}",
         out.time(webhook["created_at"].as_str().unwrap_or_default())
@@ -212,8 +233,8 @@ fn show(api: &Api, id: i64, full: bool, out: &mut Output) -> Result<(), String> 
     if let Some(rejection) = webhook["rejection"].as_str() {
         out.line(format!("Rejected  {}", clean(rejection)));
     }
-    if let Some(original) = webhook["duplicate_of"].as_i64() {
-        out.line(format!("Copy of   #{original}"));
+    if let Some(original) = webhook["duplicate_of"].as_str() {
+        out.line(format!("Copy of   {}", clean(original)));
     }
 
     out.line("\nHeaders");
@@ -250,8 +271,8 @@ fn show(api: &Api, id: i64, full: bool, out: &mut Output) -> Result<(), String> 
     for delivery in &deliveries {
         let attempts = delivery["attempts_count"].as_u64().unwrap_or(0);
         let mut line = format!(
-            "  Destination #{} {}  {}  {}",
-            delivery["destination_id"],
+            "  Destination {} {}  {}  {}",
+            or_dash(&delivery["destination_id"]),
             or_dash(&delivery["url"]),
             or_dash(&delivery["status"]),
             count(attempts, "attempt"),
@@ -278,6 +299,7 @@ fn show(api: &Api, id: i64, full: bool, out: &mut Output) -> Result<(), String> 
 }
 
 fn failures(api: &Api, filters: Filters, out: &mut Output) -> Result<(), String> {
+    filters.check()?;
     let summary = api.send(&filters.apply(Call::get("/api/v1/failures")))?;
     if out.json {
         out.print_json(&summary);
@@ -303,9 +325,9 @@ fn failures(api: &Api, filters: Filters, out: &mut Output) -> Result<(), String>
             (None, None) => "failed".to_owned(),
         };
         out.line(format!(
-            "{} to destination #{} {} {how}",
+            "{} to destination {} {} {how}",
             count(group["count"].as_u64().unwrap_or(0), "webhook"),
-            group["destination_id"],
+            or_dash(&group["destination_id"]),
             or_dash(&group["url"]),
         ));
         out.line(format!(
@@ -316,7 +338,7 @@ fn failures(api: &Api, filters: Filters, out: &mut Output) -> Result<(), String>
         ));
         out.line(format!(
             "  See one: unmissed webhooks show {}",
-            group["sample_webhook_id"]
+            or_dash(&group["sample_webhook_id"])
         ));
         if let Some(response) = group["sample_response"].as_str().filter(|body| !body.is_empty()) {
             out.line(format!("  It answered: {}", one_line(response)));
@@ -326,7 +348,8 @@ fn failures(api: &Api, filters: Filters, out: &mut Output) -> Result<(), String>
     Ok(())
 }
 
-fn resend_one(api: &Api, id: i64, args: ResendArgs, out: &mut Output) -> Result<(), String> {
+fn resend_one(api: &Api, id: &str, args: ResendArgs, out: &mut Output) -> Result<(), String> {
+    ids::check(id, ids::WEBHOOK)?;
     let filters = &args.filters;
     if args.status.is_some()
         || args.search.is_some()
@@ -337,12 +360,13 @@ fn resend_one(api: &Api, id: i64, args: ResendArgs, out: &mut Output) -> Result<
         || filters.until.is_some()
     {
         return Err(format!(
-            "To resend webhook #{id}, pass only its id and --destination. To resend many, leave out the id."
+            "To resend webhook {id}, pass only its ID and --destination. To resend many, leave out the ID."
         ));
     }
+    filters.check()?;
     let call = Call::post(format!("/api/v1/webhooks/{id}/resends"))
-        .query("destination", args.filters.destination)
-        .about(format!("webhook #{id}"));
+        .query("destination", filters.destination.as_deref())
+        .about(format!("webhook {id}"));
     let resent = api.send(&call)?;
     if out.json {
         out.print_json(&resent);
@@ -353,12 +377,12 @@ fn resend_one(api: &Api, id: i64, args: ResendArgs, out: &mut Output) -> Result<
         .as_array()
         .into_iter()
         .flatten()
-        .map(|id| format!("#{id}"))
+        .map(or_dash)
         .collect();
     out.line(match destinations.as_slice() {
-        [one] => format!("Resending webhook #{id} to destination {one}."),
+        [one] => format!("Resending webhook {id} to destination {one}."),
         many => format!(
-            "Resending webhook #{id} to {}: {}.",
+            "Resending webhook {id} to {}: {}.",
             count(many.len() as u64, "destination"),
             many.join(", ")
         ),
@@ -371,27 +395,28 @@ fn resend_one(api: &Api, id: i64, args: ResendArgs, out: &mut Output) -> Result<
 fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), String> {
     let Some(status) = args.status else {
         return Err(
-            "Pass a webhook id to resend one, or --status to resend many, like `unmissed webhooks resend --status failed --since 1h`."
+            "Pass a webhook ID to resend one, or --status to resend many, like `unmissed webhooks resend --status failed --since 1h`."
                 .to_owned(),
         );
     };
-    let call = |before: Option<i64>, dry_run: bool| {
+    args.filters.check()?;
+    check_before(args.before.as_deref())?;
+    let call = |before: &str, dry_run: bool| {
         args.filters
             .apply(Call::post("/api/v1/resends"))
             .query("status", Some(status.name()))
             .query("q", args.search.as_deref())
-            .query("before", before)
+            .query("before", Some(before))
             .query("dry_run", Some(dry_run))
     };
 
     // Pinned to the webhooks there are now, so ones arriving while the person decides aren't
     // sent too.
-    let pinned = match args.before {
+    let pinned = match args.before.clone() {
         Some(before) => before,
-        // With no webhooks yet, nothing older than the first id can match.
-        None => newest(api)?.map_or(1, |id| id + 1),
+        None => pin(api)?,
     };
-    let preview = send_waiting(api, &call(Some(pinned), true), out)?;
+    let preview = send_waiting(api, &call(&pinned, true), out)?;
     let matched = preview["matched"].as_u64().unwrap_or(0);
     if args.dry_run || matched == 0 {
         if out.json {
@@ -413,13 +438,16 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
         return Ok(());
     }
 
-    let mut before = Some(pinned);
+    let mut before = pinned;
     let mut resent = 0;
     let mut batches = Vec::new();
     loop {
-        let batch = send_waiting(api, &call(before, false), out)?;
+        let batch = send_waiting(api, &call(&before, false), out)?;
         resent += batch["resent"].as_u64().unwrap_or(0);
-        let next = batch["next_before"].as_i64().filter(|_| batch["capped"] == true);
+        let next = batch["next_before"]
+            .as_str()
+            .filter(|_| batch["capped"] == true)
+            .map(str::to_owned);
         batches.push(batch);
 
         match next {
@@ -427,7 +455,7 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
                 if !out.json {
                     out.line(format!("Resent {} so far...", count(resent, "webhook")));
                 }
-                before = Some(next);
+                before = next;
             }
             None => break,
         }
@@ -442,17 +470,22 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
     Ok(())
 }
 
-/// The id of the newest webhook, if there is one.
-fn newest(api: &Api) -> Result<Option<i64>, String> {
-    let page = api.send(&Call::get("/api/v1/webhooks").query("limit", Some(1)))?;
-    let webhooks = page["webhooks"].as_array().ok_or_else(|| {
+/// The ID just past the newest webhook, so everything before it is every webhook there is now.
+fn pin(api: &Api) -> Result<String, String> {
+    let unexpected = || {
         format!(
             "{} didn't answer like an Unmissed server. Check the address.",
             api.server
         )
-    })?;
+    };
+    let page = api.send(&Call::get("/api/v1/webhooks").query("limit", Some(1)))?;
+    let webhooks = page["webhooks"].as_array().ok_or_else(unexpected)?;
 
-    Ok(webhooks.first().and_then(|webhook| webhook["id"].as_i64()))
+    match webhooks.first() {
+        Some(webhook) => webhook["id"].as_str().and_then(ids::next).ok_or_else(unexpected),
+        // With no webhooks yet, nothing is older than the lowest ID there can be.
+        None => Ok(NO_WEBHOOK.to_owned()),
+    }
 }
 
 /// Sends the call, waiting out the resend rate limit rather than stopping partway through.
@@ -497,11 +530,20 @@ mod tests {
     use crate::output::testing::{captured, text};
     use crate::test_server::{Reply, TestServer};
 
+    const STRIPE: &str = "src_01m8qtdwp0f6z8p94yf18m8tf0";
+    const BILLING: &str = "dst_01m8qtdxn8fej9xaw69mkc37sz";
+    const WEBHOOK: &str = "wh_01m8tg8fsmeegv9dm2v41zzgs0";
+
     fn api(server: &TestServer) -> Api {
         Api {
             server: server.url.clone(),
             auth: Auth::Token("unm_test".into()),
         }
+    }
+
+    /// A webhook ID ending in `n`, so tests can count down through them.
+    fn webhook_id(n: u64) -> String {
+        format!("wh_{n:0>26}")
     }
 
     fn resend_args(status: Option<Status>, yes: bool) -> ResendArgs {
@@ -528,13 +570,13 @@ mod tests {
                 200,
                 json!({
                     "webhooks": [{
-                        "id": 42, "source": {"id": 1, "name": "Stripe"}, "method": "POST",
+                        "id": WEBHOOK, "source": {"id": STRIPE, "name": "Stripe"}, "method": "POST",
                         "event_type": "invoice.paid", "content_type": "application/json", "size": 10,
                         "status": "retrying", "rejection": null, "duplicate_of": null,
                         "destinations_count": 1, "delivered_count": 0, "attempts": 2,
                         "next_attempt_at": null, "last_status_code": 500, "created_at": "2026-12-05T12:00:03Z"
                     }],
-                    "next_before": 42
+                    "next_before": WEBHOOK
                 }),
             )
         });
@@ -560,9 +602,11 @@ mod tests {
 
         assert_eq!(
             text(&printed),
-            "ID   RECEIVED             SOURCE  EVENT         STATUS          DELIVERED\n\
-             #42  2026-12-05 12:00:03  Stripe  invoice.paid  retrying (500)  0/1\n\
-             \nThere are older ones. Add --before 42 to see them.\n"
+            format!(
+                "ID                             RECEIVED             SOURCE  EVENT         STATUS          DELIVERED\n\
+                 {WEBHOOK}  2026-12-05 12:00:03  Stripe  invoice.paid  retrying (500)  0/1\n\
+                 \nThere are older ones. Add --before {WEBHOOK} to see them.\n"
+            )
         );
         let query = &server.requests_to("/api/v1/webhooks")[0].query;
         assert_eq!(query["source"], "Stripe");
@@ -605,14 +649,14 @@ mod tests {
             Reply::json(
                 200,
                 json!({
-                    "id": 42, "source": {"id": 1, "name": "Stripe"}, "method": "POST",
+                    "id": WEBHOOK, "source": {"id": STRIPE, "name": "Stripe"}, "method": "POST",
                     "event_type": "invoice.paid", "content_type": "application/json",
-                    "rejection": null, "duplicate_of": null, "created_at": "2026-12-05T12:00:03Z",
+                    "rejection": null, "duplicate_of": "wh_01m8tg8fsmeegv9dm2v41zzgrz", "created_at": "2026-12-05T12:00:03Z",
                     "headers": [["content-type", "application/json"], ["stripe-signature", "hidden"]],
                     "body": {"encoding": "text", "content": "{\"id\":\"evt_1\u{1b}[2J\"}", "size": 9000, "truncated": true},
-                    "destinations": [{"id": 3, "url": "https://app.example.com/…", "matches": true}],
+                    "destinations": [{"id": BILLING, "url": "https://app.example.com/…", "matches": true}],
                     "deliveries": [{
-                        "id": 9, "destination_id": 3, "url": "https://app.example.com/…", "status": "retrying",
+                        "id": "dlv_01m8tg8fsmeegv9dm2v41zzgs0", "destination_id": BILLING, "url": "https://app.example.com/…", "status": "retrying",
                         "attempts_count": 2, "next_attempt_at": "2026-12-05T12:30:00Z", "delivered_at": null,
                         "last_status_code": 500, "last_error": null,
                         "attempts": [{"number": 2, "status_code": 500, "error": null, "response_body": "Undefined index:\n customer", "duration_ms": 12, "created_at": "2026-12-05T12:05:00Z"}]
@@ -622,13 +666,24 @@ mod tests {
         });
         let (mut out, printed, _) = captured(false, None);
 
-        run(&api(&server), Command::Show { id: 42, full: false }, &mut out).unwrap();
+        run(
+            &api(&server),
+            Command::Show {
+                id: WEBHOOK.into(),
+                full: false,
+            },
+            &mut out,
+        )
+        .unwrap();
 
         let shown = text(&printed);
         assert!(
-            shown.starts_with("Webhook #42 from Stripe\nReceived  2026-12-05 12:00:03\n"),
+            shown.starts_with(&format!(
+                "Webhook {WEBHOOK} from Stripe\nReceived  2026-12-05 12:00:03\n"
+            )),
             "{shown}"
         );
+        assert!(shown.contains("Copy of   wh_01m8tg8fsmeegv9dm2v41zzgrz\n"), "{shown}");
         assert!(shown.contains("  stripe-signature: hidden\n"), "{shown}");
         assert!(
             shown.contains("Body, the first 18 bytes of 8.8 KB. Add --full for all of it.\n"),
@@ -637,18 +692,27 @@ mod tests {
         // A body can't send escape codes to the terminal, or pass for the CLI's own lines.
         assert!(shown.contains("\n  {\"id\":\"evt_1\\u{1b}[2J\"}\n"), "{shown}");
         assert!(
-            shown.contains("  Destination #3 https://app.example.com/…  retrying  2 attempts, last answered 500, next try 2026-12-05 12:30:00\n"),
+            shown.contains(&format!("  Destination {BILLING} https://app.example.com/…  retrying  2 attempts, last answered 500, next try 2026-12-05 12:30:00\n")),
             "{shown}"
         );
         assert!(
             shown.contains("    Last response: Undefined index: customer\n"),
             "{shown}"
         );
-        assert!(!server.requests_to("/api/v1/webhooks/42")[0].query.contains_key("body"));
+        let path = format!("/api/v1/webhooks/{WEBHOOK}");
+        assert!(!server.requests_to(&path)[0].query.contains_key("body"));
 
         let (mut out, _, _) = captured(false, None);
-        run(&api(&server), Command::Show { id: 42, full: true }, &mut out).unwrap();
-        assert_eq!(server.requests_to("/api/v1/webhooks/42")[1].query["body"], "full");
+        run(
+            &api(&server),
+            Command::Show {
+                id: WEBHOOK.into(),
+                full: true,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(server.requests_to(&path)[1].query["body"], "full");
     }
 
     #[test]
@@ -657,8 +721,8 @@ mod tests {
             Reply::json(
                 200,
                 json!({"failures": [{
-                    "destination_id": 3, "url": "https://app.example.com/…", "status_code": 500, "error": null,
-                    "count": 42, "retrying": 40, "gave_up": 2, "sample_webhook_id": 1093,
+                    "destination_id": BILLING, "url": "https://app.example.com/…", "status_code": 500, "error": null,
+                    "count": 42, "retrying": 40, "gave_up": 2, "sample_webhook_id": WEBHOOK,
                     "sample_response": "Undefined index: customer", "last_failed_at": "2026-12-05T12:00:00Z"
                 }]}),
             )
@@ -681,43 +745,98 @@ mod tests {
 
         assert_eq!(
             text(&printed),
-            "42 webhooks to destination #3 https://app.example.com/… answered 500\n\
-             \x20 40 still being retried, 2 given up on. Last failed 2026-12-05 12:00:00.\n\
-             \x20 See one: unmissed webhooks show 1093\n\
-             \x20 It answered: Undefined index: customer\n"
+            format!(
+                "42 webhooks to destination {BILLING} https://app.example.com/… answered 500\n\
+                 \x20 40 still being retried, 2 given up on. Last failed 2026-12-05 12:00:00.\n\
+                 \x20 See one: unmissed webhooks show {WEBHOOK}\n\
+                 \x20 It answered: Undefined index: customer\n"
+            )
         );
     }
 
     #[test]
     fn resends_one_webhook() {
         let server =
-            TestServer::start(|_| Reply::json(202, json!({"destination_ids": [3], "message": "Resend queued."})));
+            TestServer::start(|_| Reply::json(202, json!({"destination_ids": [BILLING], "message": "Resend queued."})));
         let (mut out, printed, _) = captured(false, None);
         let mut args = resend_args(None, false);
-        args.id = Some(42);
+        args.id = Some(WEBHOOK.into());
         args.filters = Filters {
             source: None,
-            destination: Some(3),
+            destination: Some(BILLING.into()),
             since: None,
             until: None,
         };
 
         run(&api(&server), Command::Resend(args), &mut out).unwrap();
 
-        assert_eq!(text(&printed), "Resending webhook #42 to destination #3.\n");
         assert_eq!(
-            server.requests_to("/api/v1/webhooks/42/resends")[0].query["destination"],
-            "3"
+            text(&printed),
+            format!("Resending webhook {WEBHOOK} to destination {BILLING}.\n")
+        );
+        assert_eq!(
+            server.requests_to(&format!("/api/v1/webhooks/{WEBHOOK}/resends"))[0].query["destination"],
+            BILLING
         );
 
-        // Filters only narrow a bulk resend, so with an id they'd be quietly ignored.
+        // Filters only narrow a bulk resend, so with an ID they'd be quietly ignored.
         let mut args = resend_args(None, false);
-        args.id = Some(42);
+        args.id = Some(WEBHOOK.into());
         let error = run(&api(&server), Command::Resend(args), &mut out).unwrap_err();
         assert_eq!(
             error,
-            "To resend webhook #42, pass only its id and --destination. To resend many, leave out the id."
+            format!(
+                "To resend webhook {WEBHOOK}, pass only its ID and --destination. To resend many, leave out the ID."
+            )
         );
+    }
+
+    #[test]
+    fn a_wrong_or_mistyped_id_is_caught_before_asking_the_server() {
+        let server = TestServer::start(|_| Reply::json(200, json!({})));
+        let (mut out, _, _) = captured(false, None);
+
+        let error = run(
+            &api(&server),
+            Command::Show {
+                id: "42".into(),
+                full: false,
+            },
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(error, "That isn't a webhook ID. Pass one like wh_…");
+
+        let mut args = resend_args(None, false);
+        args.id = Some(STRIPE.into());
+        let error = run(&api(&server), Command::Resend(args), &mut out).unwrap_err();
+        assert_eq!(error, "That's a source ID. Pass a webhook ID, like wh_…");
+
+        let mut args = resend_args(Some(Status::Failed), true);
+        args.filters.destination = Some(WEBHOOK.into());
+        let error = run(&api(&server), Command::Resend(args), &mut out).unwrap_err();
+        assert_eq!(error, "That's a webhook ID. Pass a destination ID, like dst_…");
+
+        let error = run(
+            &api(&server),
+            Command::List(ListArgs {
+                filters: Filters {
+                    source: None,
+                    destination: None,
+                    since: None,
+                    until: None,
+                },
+                status: None,
+                search: None,
+                before: Some("wh_42".into()),
+                limit: 50,
+            }),
+            &mut out,
+        )
+        .unwrap_err();
+        assert_eq!(error, "That isn't a webhook ID. Pass one like wh_…");
+
+        assert!(server.requests.lock().unwrap().is_empty());
     }
 
     /// A bulk resend endpoint holding `matching` webhooks, capped at 1,000 a request.
@@ -725,7 +844,10 @@ mod tests {
         let sent = Arc::new(Mutex::new(0u64));
         TestServer::start(move |request| {
             if request.path == "/api/v1/webhooks" {
-                return Reply::json(200, json!({"webhooks": [{"id": 4999}], "next_before": 4999}));
+                return Reply::json(
+                    200,
+                    json!({"webhooks": [{"id": webhook_id(4999)}], "next_before": webhook_id(4999)}),
+                );
             }
             if request.query["dry_run"] == "true" {
                 return Reply::json(
@@ -740,7 +862,7 @@ mod tests {
             let capped = left > 1000;
             Reply::json(
                 202,
-                json!({"dry_run": false, "matched": left, "resent": now, "capped": capped, "limit": 1000, "next_before": if capped { json!(5000 - *sent) } else { json!(null) }, "message": ""}),
+                json!({"dry_run": false, "matched": left, "resent": now, "capped": capped, "limit": 1000, "next_before": if capped { json!(webhook_id(5000 - *sent)) } else { json!(null) }, "message": ""}),
             )
         })
     }
@@ -763,16 +885,46 @@ mod tests {
             "2,204 webhooks match.\nResent 1,000 webhooks so far...\nResent 2,000 webhooks so far...\nResent 2,204 webhooks.\n"
         );
         let requests = server.requests_to("/api/v1/resends");
-        let befores: Vec<Option<&str>> = requests
+        let befores: Vec<&str> = requests
             .iter()
-            .map(|request| request.query.get("before").map(String::as_str))
+            .map(|request| request.query["before"].as_str())
             .collect();
-        // Pinned to the newest webhook when it started, so new arrivals aren't resent too.
-        assert_eq!(befores, [Some("5000"), Some("5000"), Some("4000"), Some("3000")]);
+        // Pinned just past the newest webhook when it started, so new arrivals aren't resent too.
+        // IDs count in base32, so the one after ...4999 is ...499a.
+        let pinned = "wh_0000000000000000000000499a";
+        assert_eq!(
+            befores,
+            [pinned, pinned, webhook_id(4000).as_str(), webhook_id(3000).as_str()]
+        );
         assert!(
             requests
                 .iter()
                 .all(|request| request.query["status"] == "failed" && request.query["source"] == "Stripe")
+        );
+    }
+
+    #[test]
+    fn with_no_webhooks_yet_a_bulk_resend_pins_before_them_all() {
+        let server = TestServer::start(|request| match request.path.as_str() {
+            "/api/v1/webhooks" => Reply::json(200, json!({"webhooks": [], "next_before": null})),
+            _ => Reply::json(
+                200,
+                json!({"dry_run": true, "matched": 0, "resent": 0, "capped": false, "limit": 1000, "next_before": null, "message": ""}),
+            ),
+        });
+        let (mut out, printed, _) = captured(false, None);
+
+        run(
+            &api(&server),
+            Command::Resend(resend_args(Some(Status::Failed), true)),
+            &mut out,
+        )
+        .unwrap();
+
+        assert_eq!(text(&printed), "No webhooks match, so there's nothing to resend.\n");
+        assert_eq!(
+            server.requests_to("/api/v1/resends")[0].query["before"],
+            "wh_00000000000000000000000000"
         );
     }
 
@@ -828,7 +980,7 @@ mod tests {
         let error = run(&api(&server), Command::Resend(resend_args(None, true)), &mut out).unwrap_err();
 
         assert!(
-            error.starts_with("Pass a webhook id to resend one, or --status to resend many"),
+            error.starts_with("Pass a webhook ID to resend one, or --status to resend many"),
             "{error}"
         );
         assert!(server.requests.lock().unwrap().is_empty());

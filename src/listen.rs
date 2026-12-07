@@ -14,23 +14,23 @@ use ureq::http::Request;
 
 use crate::api::{Api, Call};
 use crate::auth::now;
-use crate::http;
 use crate::sse::Events;
+use crate::{http, ids};
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct Source {
-    pub id: i64,
+    pub id: String,
     pub name: String,
 }
 
 #[derive(Deserialize)]
 struct Webhook {
-    id: i64,
+    id: String,
     method: String,
     headers: Vec<(String, String)>,
     body: String,
     rejection: Option<String>,
-    duplicate_of: Option<i64>,
+    duplicate_of: Option<String>,
     created_at: String,
 }
 
@@ -53,51 +53,53 @@ const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
 const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
 pub fn run(api: &Api, wanted: Option<&str>, forward: &str) -> Result<(), String> {
-    let (sources, paths) = sources(api)?;
+    let sources = sources(api)?;
     let source = pick(&sources, wanted)?;
 
-    listen(api, &source, forward, paths)
+    listen(api, &source, forward)
 }
 
-/// Where a server keeps its API: `/api/v1`, or `/api` on servers from before it.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Paths {
-    V1,
-    Old,
-}
+const OLDER_SERVER: &str =
+    "Your Unmissed server is older than this CLI. Update the server: https://unmissed.dev/docs/upgrade";
 
-impl Paths {
-    fn stream(self, source: i64) -> String {
-        match self {
-            Self::V1 => format!("/api/v1/sources/{source}/stream"),
-            Self::Old => format!("/api/sources/{source}/stream"),
+/// The sources' IDs and names. A server from before prefixed IDs answers with numbers.
+pub fn sources(api: &Api) -> Result<Vec<Source>, String> {
+    let list = match api.send(&Call::get("/api/v1/sources")) {
+        Ok(list) => list,
+        Err(failure) if failure.status == Some(404) => {
+            return Err(format!(
+                "{} has no Unmissed API. Check the address, or update the server: https://unmissed.dev/docs/upgrade",
+                api.server
+            ));
         }
-    }
-}
-
-/// The sources' ids and names, from a server of any age.
-pub fn sources(api: &Api) -> Result<(Vec<Source>, Paths), String> {
-    let (list, paths) = match api.send(&Call::get("/api/v1/sources")) {
-        Ok(list) => (list, Paths::V1),
-        Err(failure) if failure.status == Some(404) => (api.send(&Call::get("/api/sources"))?, Paths::Old),
         Err(failure) => return Err(failure.message),
     };
+    if list
+        .as_array()
+        .is_some_and(|sources| sources.iter().any(|source| source["id"].is_number()))
+    {
+        return Err(OLDER_SERVER.to_owned());
+    }
 
-    let sources = serde_json::from_value(list).map_err(|_| {
+    serde_json::from_value(list).map_err(|_| {
         format!(
             "{} didn't answer like an Unmissed server. Check the address.",
             api.server
         )
-    })?;
-
-    Ok((sources, paths))
+    })
 }
 
 pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> {
     let names = || {
         sources
             .iter()
-            .map(|source| format!("  {:>4}  {}", source.id, crate::output::clean(&source.name)))
+            .map(|source| {
+                format!(
+                    "  {}  {}",
+                    crate::output::clean(&source.id),
+                    crate::output::clean(&source.name)
+                )
+            })
             .collect::<Vec<_>>()
             .join("\n")
     };
@@ -106,13 +108,16 @@ pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> 
         return match sources {
             [] => Err("You don't have any sources yet. Add one with `unmissed sources create`.".into()),
             [only] => Ok(only.clone()),
-            _ => Err(format!("Which source? Pass its name or number:\n{}", names())),
+            _ => Err(format!("Which source? Pass its name or ID:\n{}", names())),
         };
     };
+    if ids::is_any(wanted) {
+        ids::check(wanted, ids::SOURCE)?;
+    }
 
     sources
         .iter()
-        .find(|source| source.id.to_string() == wanted)
+        .find(|source| source.id == wanted)
         .or_else(|| sources.iter().find(|source| source.name.eq_ignore_ascii_case(wanted)))
         .cloned()
         .ok_or_else(|| match sources {
@@ -121,19 +126,19 @@ pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> 
         })
 }
 
-fn listen(api: &Api, source: &Source, forward: &str, paths: Paths) -> Result<(), String> {
+fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
     let stream_agent = http::stream_agent();
     let forward_agent = http::forwarding_agent();
     // Without tz data, or with a bad TZDIR, times fall back to UTC rather than stopping the CLI.
     let zone = TimeZone::try_system().ok();
-    let mut after: Option<i64> = None;
+    let mut after: Option<String> = None;
     // A reconnect sends the last few seconds again, in case one committed while disconnected.
-    let mut handled: Vec<(i64, Instant)> = Vec::new();
+    let mut handled: Vec<(String, Instant)> = Vec::new();
     let mut wait = Duration::from_secs(1);
 
     loop {
-        let call = Call::get(paths.stream(source.id))
-            .query("after", after)
+        let call = Call::get(format!("/api/v1/sources/{}/stream", source.id))
+            .query("after", after.as_deref())
             .about(format!("source {}", source.name));
         let connected = Instant::now();
 
@@ -152,7 +157,7 @@ fn listen(api: &Api, source: &Source, forward: &str, paths: Paths) -> Result<(),
 
                     match event.name.as_str() {
                         "ready" if after.is_none() => {
-                            after = event.data.parse().ok();
+                            after = Some(event.data).filter(|id| ids::check(id, ids::WEBHOOK).is_ok());
                             println!(
                                 "Listening to {}. New webhooks go to {forward}. Press Ctrl+C to stop.",
                                 crate::output::clean(&source.name)
@@ -164,10 +169,10 @@ fn listen(api: &Api, source: &Source, forward: &str, paths: Paths) -> Result<(),
                                 if handled.iter().any(|(id, _)| *id == webhook.id) {
                                     continue;
                                 }
-                                handled.push((webhook.id, Instant::now()));
-                                // A webhook that committed late has a lower id, and mustn't move
-                                // the resume point back.
-                                after = after.max(Some(webhook.id));
+                                handled.push((webhook.id.clone(), Instant::now()));
+                                // A webhook that committed late has a lower ID, and mustn't move
+                                // the resume point back. Webhook IDs sort as plain text.
+                                after = after.max(Some(webhook.id.clone()));
                                 println!(
                                     "{}",
                                     deliver(&forward_agent, forward, &webhook, zone.as_ref(), &LOCAL_RETRY_WAITS)
@@ -257,13 +262,17 @@ fn arrived_at(created_at: &str, zone: Option<&TimeZone>) -> String {
 /// repeat the bug being debugged. A timeout isn't retried either, since the app may have it.
 fn deliver(agent: &Agent, forward: &str, webhook: &Webhook, zone: Option<&TimeZone>, waits: &[Duration]) -> String {
     let time = arrived_at(&webhook.created_at, zone);
-    let label = format!("{time}  {} #{}", crate::output::clean(&webhook.method), webhook.id);
+    let label = format!(
+        "{time}  {} {}",
+        crate::output::clean(&webhook.method),
+        crate::output::clean(&webhook.id)
+    );
 
     if let Some(rejection) = &webhook.rejection {
         return format!("{label}  skipped: {}", crate::output::clean(rejection));
     }
-    if let Some(original) = webhook.duplicate_of {
-        return format!("{label}  skipped: a copy of #{original}");
+    if let Some(original) = &webhook.duplicate_of {
+        return format!("{label}  skipped: a copy of {}", crate::output::clean(original));
     }
 
     let body = match STANDARD.decode(&webhook.body) {
@@ -342,52 +351,61 @@ mod tests {
     use crate::api::Auth;
     use crate::test_server::{PrivateCa, Reply, TestServer};
 
+    const STRIPE: &str = "src_01m8qtdwp0f6z8p94yf18m8tf0";
+    const GITHUB: &str = "src_01m8qtdwp0f6z8p94yf18m8tf1";
+    const WEBHOOK: &str = "wh_01m8tg8fsmeegv9dm2v41zzgs0";
+
     fn sources() -> Vec<Source> {
         vec![
             Source {
-                id: 1,
+                id: STRIPE.into(),
                 name: "Stripe".into(),
             },
             Source {
-                id: 2,
+                id: GITHUB.into(),
                 name: "GitHub".into(),
             },
         ]
     }
 
     #[test]
-    fn picks_a_source_by_number_or_name() {
-        assert_eq!(pick(&sources(), Some("2")).unwrap().name, "GitHub");
-        assert_eq!(pick(&sources(), Some("stripe")).unwrap().id, 1);
+    fn picks_a_source_by_id_or_name() {
+        assert_eq!(pick(&sources(), Some(GITHUB)).unwrap().name, "GitHub");
+        assert_eq!(pick(&sources(), Some("stripe")).unwrap().id, STRIPE);
         assert!(pick(&sources(), Some("Shopify")).unwrap_err().contains("GitHub"));
+        assert_eq!(
+            pick(&sources(), Some(WEBHOOK)).unwrap_err(),
+            "That's a webhook ID. Pass a source ID, like src_…"
+        );
     }
 
     #[test]
     fn picks_the_only_source_when_none_is_named() {
-        assert_eq!(pick(&sources()[..1], None).unwrap().id, 1);
+        assert_eq!(pick(&sources()[..1], None).unwrap().id, STRIPE);
         assert!(pick(&sources(), None).unwrap_err().starts_with("Which source?"));
         assert!(pick(&[], None).is_err());
     }
 
     #[test]
-    fn uses_the_old_paths_on_a_server_from_before_v1() {
-        let old = TestServer::start(|request| match request.path.as_str() {
-            "/api/sources" => Reply::json(200, json!([{"id": 4, "name": "Stripe"}])),
+    fn says_to_update_a_server_from_before_prefixed_ids() {
+        let numbered =
+            TestServer::start(|_| Reply::json(200, json!([{"id": 1, "name": "Stripe", "receiving_url": null}])));
+        let before_v1 = TestServer::start(|request| match request.path.as_str() {
+            "/api/sources" => Reply::json(200, json!([{"id": 1, "name": "Stripe"}])),
             _ => Reply::json(404, json!({"message": "Not Found"})),
         });
-        let new = TestServer::start(|_| Reply::json(200, json!([{"id": 4, "name": "Stripe", "receiving_url": null}])));
+        let current =
+            TestServer::start(|_| Reply::json(200, json!([{"id": STRIPE, "name": "Stripe", "receiving_url": null}])));
         let api = |server: &TestServer| Api {
             server: server.url.clone(),
             auth: Auth::Token("unm_test".into()),
         };
 
-        let (found, paths) = super::sources(&api(&old)).unwrap();
-        assert_eq!((found[0].id, paths), (4, Paths::Old));
-        assert_eq!(paths.stream(4), "/api/sources/4/stream");
-
-        let (found, paths) = super::sources(&api(&new)).unwrap();
-        assert_eq!((found[0].name.as_str(), paths), ("Stripe", Paths::V1));
-        assert_eq!(paths.stream(4), "/api/v1/sources/4/stream");
+        assert_eq!(super::sources(&api(&numbered)).unwrap_err(), OLDER_SERVER);
+        assert!(super::sources(&api(&before_v1)).unwrap_err().ends_with(
+            "has no Unmissed API. Check the address, or update the server: https://unmissed.dev/docs/upgrade"
+        ));
+        assert_eq!(super::sources(&api(&current)).unwrap()[0].id, STRIPE);
     }
 
     #[test]
@@ -407,7 +425,7 @@ mod tests {
             _ => Reply {
                 status: 200,
                 headers: vec![("content-type".into(), "text/event-stream".into())],
-                body: "event: ready\ndata: 7\n\n".into(),
+                body: format!("event: ready\ndata: {WEBHOOK}\n\n"),
             },
         });
         let (_dir, store) = crate::auth::test_store_with(crate::auth::test_sign_in(&server.url, now() - 10));
@@ -416,19 +434,19 @@ mod tests {
             auth: Auth::SignIn(store),
         };
         let source = Source {
-            id: 4,
+            id: STRIPE.into(),
             name: "Stripe".into(),
         };
         let started = Instant::now();
 
-        let error = listen(&api, &source, "http://127.0.0.1:9/webhooks", Paths::V1).unwrap_err();
+        let error = listen(&api, &source, "http://127.0.0.1:9/webhooks").unwrap_err();
 
         assert_eq!(error, "There's no source Stripe. It may have been deleted.");
-        let streams = server.requests_to("/api/v1/sources/4/stream");
+        let streams = server.requests_to(&format!("/api/v1/sources/{STRIPE}/stream"));
         assert_eq!(streams.len(), 2);
         assert_eq!(streams[0].bearer(), Some("unm_at_1"));
         assert_eq!(streams[1].bearer(), Some("unm_at_2"));
-        assert_eq!(streams[1].query["after"], "7");
+        assert_eq!(streams[1].query["after"], WEBHOOK);
         // A noisy reconnect waits a second first.
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
     }
@@ -444,7 +462,7 @@ mod tests {
 
     fn webhook() -> Webhook {
         Webhook {
-            id: 7,
+            id: WEBHOOK.into(),
             method: "POST".into(),
             headers: vec![
                 ("Connection".into(), "close, X-Hop".into()),
@@ -488,6 +506,20 @@ mod tests {
     }
 
     #[test]
+    fn skips_a_copy_and_names_the_original() {
+        let mut copy = webhook();
+        copy.id = "wh_01m8tg8fsmeegv9dm2v41zzgs1".into();
+        copy.duplicate_of = Some(WEBHOOK.into());
+
+        let line = deliver(&http::forwarding_agent(), "http://127.0.0.1:9/", &copy, None, &NO_WAIT);
+
+        assert_eq!(
+            line,
+            format!("12:03:11 UTC  POST wh_01m8tg8fsmeegv9dm2v41zzgs1  skipped: a copy of {WEBHOOK}")
+        );
+    }
+
+    #[test]
     fn retries_an_app_that_cant_be_reached_then_gives_up() {
         // A port nothing listens on.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -502,7 +534,7 @@ mod tests {
             Some(&TimeZone::UTC),
             &NO_WAIT,
         );
-        assert!(line.starts_with("12:03:11  POST #7"), "{line}");
+        assert!(line.starts_with(&format!("12:03:11  POST {WEBHOOK}")), "{line}");
         assert!(line.ends_with("gave up after 2 retries"), "{line}");
     }
 
@@ -515,7 +547,7 @@ mod tests {
 
         assert!(
             line.starts_with(&format!(
-                "12:03:11 UTC  POST #7  → This computer doesn't trust the certificate {} uses.",
+                "12:03:11 UTC  POST {WEBHOOK}  → This computer doesn't trust the certificate {} uses.",
                 app.url
             )),
             "{line}"
@@ -550,7 +582,7 @@ mod tests {
         let request = server.join().unwrap();
 
         // Only one request was taken, so a retry would have ended in "gave up".
-        assert!(line.starts_with("12:03:11 UTC  POST #7"), "{line}");
+        assert!(line.starts_with(&format!("12:03:11 UTC  POST {WEBHOOK}")), "{line}");
         assert!(line.contains("→ 500"), "{line}");
         assert!(request.contains("x-kept: 1"));
         assert!(!request.contains("x-hop"));

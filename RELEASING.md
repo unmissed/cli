@@ -23,6 +23,10 @@ Wait for one release to finish before you tag the next, so an older run can't ov
 
 The install script is downloaded from the release marked latest, so that must always be the newest CLI release.
 
+## If the Homebrew job fails
+
+The release is still published, so don't re-release. Publish the formula by hand: download `unmissed.rb` from the release (`gh release download v0.3.1 -R unmissed/cli -p unmissed.rb`), copy it to `Formula/unmissed.rb` in a clone of [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap), commit it as `unmissed 0.3.1` and push.
+
 ## Changing the release setup
 
 The settings live in `dist-workspace.toml`. The workflow in `.github/workflows/release.yml` is generated from them, so don't edit it by hand. After changing the settings, regenerate it with the dist version named in `cargo-dist-version`:

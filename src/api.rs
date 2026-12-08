@@ -8,8 +8,8 @@ use ureq::Body;
 use ureq::http::{Request, Response};
 
 use crate::auth::Store;
-use crate::http;
 use crate::output::clean;
+use crate::{http, ids};
 
 /// How the CLI proves who it is.
 pub enum Auth {
@@ -84,6 +84,11 @@ impl Call {
     pub fn arguments(mut self, arguments: &'static [&'static str]) -> Self {
         self.arguments = arguments;
         self
+    }
+
+    /// Whether the call names a record by its prefixed ID, in the path or the query.
+    fn has_ids(&self) -> bool {
+        self.path.split('/').any(ids::is_any) || self.query.iter().any(|(_, value)| ids::is_any(value))
     }
 }
 
@@ -261,6 +266,23 @@ impl Api {
         })
     }
 
+    /// Whether the server is from before prefixed IDs. Since those, a server turns away a CLI that
+    /// doesn't say it reads them, before asking who it is, so only an older one wants a sign-in.
+    /// Sent without the token, which this doesn't need.
+    fn predates_prefixed_ids(&self) -> bool {
+        let Ok(request) = Request::get(format!("{}/api/v1/me", self.server))
+            .header("accept", "application/json")
+            .header("user-agent", concat!("unmissed-cli/", env!("CARGO_PKG_VERSION")))
+            .body(())
+        else {
+            return false;
+        };
+
+        http::token_agent()
+            .run(request)
+            .is_ok_and(|response| response.status().as_u16() == 401)
+    }
+
     fn failure(&self, call: &Call, mut response: Response<Body>) -> Failure {
         let server = &self.server;
         let status = response.status().as_u16();
@@ -281,6 +303,9 @@ impl Api {
         let message = body["message"].as_str().map(clean);
 
         let message = match status {
+            // A server from before prefixed IDs can't find a record by one, or reads it as a
+            // name that doesn't match anything.
+            400 | 404 | 422 if call.has_ids() && self.predates_prefixed_ids() => OLDER_SERVER.to_owned(),
             401 => match self.auth {
                 Auth::Token(_) => format!(
                     "That token doesn't work. Create a new one on the CLI page of {server}, or run `unmissed login {server}`."

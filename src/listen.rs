@@ -77,6 +77,9 @@ const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
 const MAX_CURSOR: usize = 4096;
 /// Waits before each retry when the local app can't be reached, like while it restarts on save.
 const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
+/// How long the source's settings are used before they're read again, so a secret removed from
+/// the source stops being added within about a minute.
+const REREAD_SOURCE: Duration = Duration::from_secs(60);
 
 pub fn run(api: &Api, wanted: Option<&str>, forward: &str, secret: Option<&str>) -> Result<(), String> {
     let sources = sources(api)?;
@@ -142,11 +145,12 @@ pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> 
         })
 }
 
-fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Result<(), String> {
-    let secret_header = source.secret_header();
+/// The secret to put back in a webhook from `source`, if any, and what to say when it's left
+/// hidden.
+fn secret_for<'a>(source: &Source, secret: Option<&'a str>) -> (Option<&'a str>, String) {
     // Nothing checked an unchecked source's webhooks, so anyone could have sent them. Like the
     // server's own deliveries, the CLI doesn't add a secret that would let them past the app.
-    let (secret, hint) = if source.signatures_unchecked {
+    if source.signatures_unchecked {
         (
             None,
             format!(
@@ -156,8 +160,36 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
         )
     } else {
         (secret, SECRET_HINT.to_owned())
-    };
-    let mut hinted = false;
+    }
+}
+
+/// The source's settings as they are now, or `None` when the server doesn't say.
+fn reread(api: &Api, id: &str) -> Option<Source> {
+    let source = api.send(&Call::get(format!("/api/v1/sources/{id}"))).ok()?;
+    serde_json::from_value::<Source>(source)
+        .ok()
+        .filter(|source| source.id == id)
+}
+
+fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Result<(), String> {
+    listen_rereading(api, source, forward, secret, REREAD_SOURCE)
+}
+
+/// Like [`listen`], reading the source's settings again on each reconnect, and before a webhook
+/// when they were last read longer than `reread_every` ago.
+fn listen_rereading(
+    api: &Api,
+    source: &Source,
+    forward: &str,
+    given_secret: Option<&str>,
+    reread_every: Duration,
+) -> Result<(), String> {
+    // Someone may remove the secret or change the check while this runs, and then the CLI must
+    // stop adding the secret.
+    let mut source = source.clone();
+    let mut read_at = Instant::now();
+    let mut first = true;
+    let mut hinted: Option<String> = None;
     let stream_agent = http::stream_agent();
     let forward_agent = http::forwarding_agent();
     // Without tz data, or with a bad TZDIR, times fall back to UTC rather than stopping the CLI.
@@ -172,6 +204,11 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
     let mut wait = Duration::from_secs(1);
 
     loop {
+        if !first && let Some(fresh) = reread(api, &source.id) {
+            source = fresh;
+            read_at = Instant::now();
+        }
+        first = false;
         let call = Call::get(format!("/api/v1/sources/{}/stream", source.id))
             .query("cursor", cursor.as_deref())
             .query("after", after.as_deref())
@@ -217,15 +254,25 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
                                 // A webhook that committed late has a lower ID, and mustn't move
                                 // the resume point back. Webhook IDs sort as plain text.
                                 after = after.max(Some(webhook.id.clone()));
-                                let still_hidden =
-                                    secret_header.is_some_and(|header| restore_secret(&mut webhook, header, secret));
+                                if read_at.elapsed() >= reread_every {
+                                    if let Some(fresh) = reread(api, &source.id) {
+                                        source = fresh;
+                                    }
+                                    // Tried again only after another wait, so a server that
+                                    // doesn't answer doesn't slow every webhook.
+                                    read_at = Instant::now();
+                                }
+                                let (secret, hint) = secret_for(&source, given_secret);
+                                let still_hidden = source
+                                    .secret_header()
+                                    .is_some_and(|header| restore_secret(&mut webhook, header, secret));
                                 println!(
                                     "{}",
                                     deliver(&forward_agent, forward, &webhook, zone.as_ref(), &LOCAL_RETRY_WAITS)
                                 );
-                                if still_hidden && !hinted {
+                                if still_hidden && hinted.as_ref() != Some(&hint) {
                                     eprintln!("{hint}");
-                                    hinted = true;
+                                    hinted = Some(hint);
                                 }
                             }
                             Err(error) => eprintln!("Skipped a webhook the CLI couldn't read: {error}"),
@@ -516,10 +563,49 @@ mod tests {
         let streams = server.requests_to(&format!("/api/v1/sources/{STRIPE}/stream"));
         assert_eq!(streams.len(), 2);
         assert_eq!(streams[0].bearer(), Some("unm_at_1"));
-        assert_eq!(streams[1].bearer(), Some("unm_at_2"));
+        // Each token runs out within a minute, so reading the source again on reconnect took one.
+        let reread = server.requests_to(&format!("/api/v1/sources/{STRIPE}"));
+        assert_eq!(reread[0].bearer(), Some("unm_at_2"));
+        assert_eq!(streams[1].bearer(), Some("unm_at_3"));
         assert_eq!(streams[1].query["after"], WEBHOOK);
         // A noisy reconnect waits a second first.
         assert!(started.elapsed() < Duration::from_secs(1), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn reads_the_source_again_once_its_settings_are_old() {
+        // The secret was removed after the CLI first read the source.
+        let server = TestServer::start(|request| match request.path.as_str() {
+            path if path == format!("/api/v1/sources/{STRIPE}") => Reply::json(
+                200,
+                json!({"id": STRIPE, "name": "Orders", "signature_scheme": "supabase", "signature_header": "x-webhook-secret", "signatures_unchecked": true}),
+            ),
+            _ if request.query.contains_key("after") => Reply::json(404, json!({"message": "Not Found"})),
+            _ => {
+                let webhook = json!({"id": WEBHOOK, "method": "POST", "headers": [["X-Webhook-Secret", "hidden"]], "body": "e30=", "rejection": null, "duplicate_of": null, "created_at": "2026-12-04T12:03:11Z"});
+                Reply {
+                    status: 200,
+                    headers: vec![("content-type".into(), "text/event-stream".into())],
+                    body: format!("event: ready\ndata: {WEBHOOK}\n\nevent: webhook\ndata: {webhook}\n\n"),
+                }
+            }
+        });
+        let api = Api {
+            server: server.url.clone(),
+            auth: Auth::Token("unm_test".into()),
+        };
+        let mut orders = source(STRIPE, "Orders");
+        orders.signature_scheme = Some("supabase".into());
+        orders.signature_header = Some("x-webhook-secret".into());
+        let secret = |reread_every| {
+            let app = TestServer::start(|_| Reply::json(200, json!({})));
+            listen_rereading(&api, &orders, &app.url, Some("s3cret"), reread_every).unwrap_err();
+            let requests = app.requests.lock().unwrap();
+            requests[0].headers["x-webhook-secret"].clone()
+        };
+
+        assert_eq!(secret(Duration::from_secs(3600)), "s3cret");
+        assert_eq!(secret(Duration::ZERO), "hidden");
     }
 
     #[test]

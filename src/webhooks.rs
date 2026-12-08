@@ -13,6 +13,8 @@ use crate::output::{Output, clean, count, or_dash, size, table, thousands};
 
 /// The lowest webhook ID there can be.
 const NO_WEBHOOK: &str = "wh_00000000000000000000000000";
+/// Where the server stops counting a bulk resend's matches.
+const MAX_COUNTED: u64 = 100_000;
 
 #[derive(Subcommand)]
 pub enum Command {
@@ -450,7 +452,7 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
     if !out.json {
         out.line(format!("{}.", matching(matched)));
     }
-    if !out.confirm(&format!("Resend {}?", count(matched, "webhook")), args.yes)? {
+    if !out.confirm(&format!("Resend {}?", webhooks(matched)), args.yes)? {
         out.line("Nothing was resent.");
         return Ok(());
     }
@@ -621,10 +623,23 @@ fn send_waiting(api: &Api, call: &Call, out: &mut Output) -> Result<Value, Strin
     Err("The server kept asking the CLI to slow down. Try again in a few minutes.".to_owned())
 }
 
-/// "1 webhook matches", "2 webhooks match".
+/// "1 webhook matches", "2 webhooks match", "More than 100,000 webhooks match".
 fn matching(n: u64) -> String {
-    let verb = if n == 1 { "matches" } else { "match" };
-    format!("{} {verb}", count(n, "webhook"))
+    match n {
+        1 => "1 webhook matches".to_owned(),
+        n if n >= MAX_COUNTED => format!("More than {} webhooks match", thousands(MAX_COUNTED)),
+        n => format!("{} match", count(n, "webhook")),
+    }
+}
+
+/// How many webhooks a bulk resend matched. The server stops counting at [`MAX_COUNTED`], so
+/// that many means at least that many.
+fn webhooks(matched: u64) -> String {
+    if matched >= MAX_COUNTED {
+        format!("more than {} webhooks", thousands(MAX_COUNTED))
+    } else {
+        count(matched, "webhook")
+    }
 }
 
 /// A response from an app, on one line and no longer than a line.
@@ -954,6 +969,77 @@ mod tests {
         assert_eq!(error, "That isn't a webhook ID. Pass one like wh_…");
 
         assert!(server.requests.lock().unwrap().is_empty());
+    }
+
+    /// A server that can't find `webhook` and has no source by the ID given. `older` is from
+    /// before prefixed IDs: it doesn't know the header saying the CLI reads them, so it asks who's
+    /// calling, where a newer one turns away a CLI without it.
+    fn server_without(older: bool) -> TestServer {
+        TestServer::start(move |request| match request.headers.get("unmissed-ids") {
+            None if older => Reply::json(401, json!({"message": "Unauthenticated."})),
+            None => Reply::json(426, json!({"message": "Update the Unmissed CLI to use this server."})),
+            Some(_) if request.path == "/api/v1/webhooks" => Reply::json(
+                422,
+                json!({"message": "There's no source with that name or id.", "errors": {"source": ["There's no source with that name or id."]}}),
+            ),
+            Some(_) => Reply::json(404, json!({"message": "Not Found"})),
+        })
+    }
+
+    #[test]
+    fn an_id_a_server_from_before_prefixed_ids_cant_find_says_to_update_it() {
+        let show = || Command::Show {
+            id: WEBHOOK.into(),
+            full: false,
+        };
+        let list = || {
+            Command::List(ListArgs {
+                filters: Filters {
+                    source: Some(STRIPE.into()),
+                    destination: None,
+                    since: None,
+                    until: None,
+                },
+                status: None,
+                search: None,
+                before: None,
+                limit: 50,
+            })
+        };
+        let resend = || {
+            let mut args = resend_args(None, false);
+            args.id = Some(WEBHOOK.into());
+            args.filters.source = None;
+            args.filters.since = None;
+            Command::Resend(args)
+        };
+        let (mut out, _, _) = captured(false, None);
+
+        let older = server_without(true);
+        for command in [show(), list(), resend()] {
+            assert_eq!(
+                run(&api(&older), command, &mut out).unwrap_err(),
+                crate::api::OLDER_SERVER
+            );
+        }
+        // Asked who's calling once for each, without the token.
+        let asked = older.requests_to("/api/v1/me");
+        assert_eq!(asked.len(), 3);
+        assert!(asked.iter().all(|request| request.bearer().is_none()));
+
+        let current = server_without(false);
+        assert_eq!(
+            run(&api(&current), show(), &mut out).unwrap_err(),
+            format!("There's no webhook {WEBHOOK}. It may have been deleted.")
+        );
+        assert_eq!(
+            run(&api(&current), list(), &mut out).unwrap_err(),
+            "--source: There's no source with that name or id."
+        );
+        assert_eq!(
+            run(&api(&current), resend(), &mut out).unwrap_err(),
+            format!("There's no webhook {WEBHOOK}. It may have been deleted.")
+        );
     }
 
     /// A bulk resend endpoint holding `matching` webhooks, capped at 1,000 a request.
@@ -1300,5 +1386,38 @@ mod tests {
 
         assert_eq!(text(&printed), "1 webhook matches. Nothing was resent.\n");
         assert!(asked.borrow().is_empty());
+    }
+
+    #[test]
+    fn a_count_at_the_servers_cap_says_more_than() {
+        let server = bulk_server(100_000);
+        let (mut out, printed, _) = captured(false, Some(true));
+        let mut args = resend_args(Some(Status::Failed), false);
+        args.dry_run = true;
+        run(&api(&server), Command::Resend(args), &mut out).unwrap();
+        assert_eq!(
+            text(&printed),
+            "More than 100,000 webhooks match. Nothing was resent.\n"
+        );
+
+        let (mut out, printed, asked) = captured(false, Some(false));
+        run(
+            &api(&server),
+            Command::Resend(resend_args(Some(Status::Failed), false)),
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), ["Resend more than 100,000 webhooks?"]);
+        assert_eq!(
+            text(&printed),
+            "More than 100,000 webhooks match.\nNothing was resent.\n"
+        );
+
+        let server = bulk_server(99_999);
+        let (mut out, printed, _) = captured(false, Some(true));
+        let mut args = resend_args(Some(Status::Failed), false);
+        args.dry_run = true;
+        run(&api(&server), Command::Resend(args), &mut out).unwrap();
+        assert_eq!(text(&printed), "99,999 webhooks match. Nothing was resent.\n");
     }
 }

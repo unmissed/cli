@@ -116,5 +116,3 @@ Pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), and report se
 ## Licence
 
 [MIT](LICENSE).
-
-<!-- TEMPORARY: docs-only CI proof -->

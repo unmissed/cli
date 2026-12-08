@@ -1,5 +1,7 @@
 //! Calls to an Unmissed server's API, signed in with `unmissed login` or an API token.
 
+use jiff::Timestamp;
+use jiff::fmt::rfc2822::DateTimeParser;
 use serde_json::Value;
 use ureq::Agent;
 use ureq::Body;
@@ -149,7 +151,18 @@ impl From<String> for Failure {
 impl Api {
     /// The call's JSON answer.
     pub fn send(&self, call: &Call) -> Result<Value, Failure> {
+        self.send_dated(call).map(|(answer, _)| answer)
+    }
+
+    /// Like [`Api::send`], with the time on the server's clock when it answered, from its `Date`
+    /// header, when it sent one the CLI can read.
+    pub fn send_dated(&self, call: &Call) -> Result<(Value, Option<Timestamp>), Failure> {
         let mut response = self.response(&http::agent(), call)?;
+        let date = response
+            .headers()
+            .get("date")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| DateTimeParser::new().parse_timestamp(value).ok());
         let body = response
             .body_mut()
             .with_config()
@@ -157,7 +170,7 @@ impl Api {
             .read_to_string()
             .map_err(|error| Failure::new(format!("Couldn't read the answer from {}: {error}", self.server)))?;
         if body.trim().is_empty() {
-            return Ok(Value::Null);
+            return Ok((Value::Null, date));
         }
 
         let answer: Value = serde_json::from_str(&body).map_err(|_| {
@@ -174,7 +187,7 @@ impl Api {
             }));
         }
 
-        Ok(answer)
+        Ok((answer, date))
     }
 
     /// Sends the call, renewing a sign-in the server turned away once. Anything but a success is

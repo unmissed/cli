@@ -402,8 +402,17 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
     };
     args.filters.check()?;
     check_before(args.before.as_deref())?;
+    // The server measures a span like 1h from each request, so the count, every batch and the
+    // command that resends the rest would each see a different window. Measure it once.
+    let started = Timestamp::now();
+    let filters = Filters {
+        source: args.filters.source.clone(),
+        destination: args.filters.destination.clone(),
+        since: args.filters.since.as_deref().map(|since| absolute(since, started)),
+        until: args.filters.until.as_deref().map(|until| absolute(until, started)),
+    };
     let call = |before: &str, dry_run: bool| {
-        args.filters
+        filters
             .apply(Call::post("/api/v1/resends"))
             .query("status", Some(status.name()))
             .query("q", args.search.as_deref())
@@ -411,7 +420,6 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
             .query("dry_run", Some(dry_run))
     };
 
-    let started = Timestamp::now();
     // Pinned to the webhooks there are now, so ones arriving while the person decides aren't
     // sent too.
     let pinned = match args.before.clone() {
@@ -449,7 +457,7 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
             // Running the same command again would resend the batches that already went, so say
             // how to pick up from the one that failed instead.
             Err(error) if !batches.is_empty() => {
-                let command = resume_command(&args, status, &before, started, out.json);
+                let command = resume_command(&api.server, &args, &filters, status, &before, out.json);
                 if out.json {
                     out.print_json(&json!({
                         "matched": matched,
@@ -461,7 +469,7 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
                     }));
                 }
                 return Err(format!(
-                    "{error}\nResent {} before the error. To resend the rest, run:\n\n  {command}",
+                    "{error}\nResent {} before the error. The batch that failed may have gone too. To resend the rest, run:\n\n  {command}",
                     count(resent, "webhook")
                 ));
             }
@@ -494,30 +502,32 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
     Ok(())
 }
 
-/// The command that resends what's left of a bulk resend: the same filters, from `before` on.
-fn resume_command(args: &ResendArgs, status: Status, before: &str, started: Timestamp, json: bool) -> String {
-    let filters = &args.filters;
-    let mut words = vec!["unmissed webhooks resend --status".to_owned(), status.name().to_owned()];
+/// The command that resends what's left of a bulk resend: the same server and filters, from
+/// `before` on. The server is always there, since a different default one would resend that
+/// server's webhooks instead, maybe with --yes.
+fn resume_command(
+    server: &str,
+    args: &ResendArgs,
+    filters: &Filters,
+    status: Status,
+    before: &str,
+    json: bool,
+) -> String {
+    let mut words = vec!["unmissed webhooks resend".to_owned()];
     let flags = [
-        ("--source", filters.source.clone()),
-        ("--destination", filters.destination.clone()),
-        // What's left is the oldest of the matches, so a span like 1h, measured again later,
-        // would leave them out. Pin it to the time it meant when this run started.
-        (
-            "--since",
-            filters.since.as_deref().map(|since| absolute(since, started)),
-        ),
-        (
-            "--until",
-            filters.until.as_deref().map(|until| absolute(until, started)),
-        ),
-        ("--search", args.search.clone()),
-        ("--before", Some(before.to_owned())),
+        ("--server", Some(server)),
+        ("--status", Some(status.name())),
+        ("--source", filters.source.as_deref()),
+        ("--destination", filters.destination.as_deref()),
+        ("--since", filters.since.as_deref()),
+        ("--until", filters.until.as_deref()),
+        ("--search", args.search.as_deref()),
+        ("--before", Some(before)),
     ];
+    // Joined with = so a value starting with a dash isn't read as another option.
     for (flag, value) in flags {
         if let Some(value) = value {
-            words.push(flag.to_owned());
-            words.push(shell_quote(&value));
+            words.push(format!("{flag}={}", shell_quote(value)));
         }
     }
     if args.yes {
@@ -532,6 +542,7 @@ fn resume_command(args: &ResendArgs, status: Status, before: &str, started: Time
 /// A span like 30m, 1h or 7d as the time it was that long before `now`. Anything else, like a
 /// time already, stays as it is.
 fn absolute(at: &str, now: Timestamp) -> String {
+    let at = at.trim();
     let unit = match at.chars().last() {
         Some('s') => 1,
         Some('m') => 60,
@@ -613,6 +624,8 @@ fn one_line(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Mutex};
+
+    use clap::Parser;
 
     use super::*;
     use crate::api::Auth;
@@ -1020,29 +1033,67 @@ mod tests {
         assert_eq!(
             error,
             format!(
-                "{} had a problem (500). Try again in a moment.\n\
-                 Resent 2,000 webhooks before the error. To resend the rest, run:\n\n  \
-                 unmissed webhooks resend --status failed --source Stripe --since 2026-12-05T09:00:00Z --search 'cus 1' --before {}",
-                server.url,
-                webhook_id(3000)
+                "{url} had a problem (500). Try again in a moment.\n\
+                 Resent 2,000 webhooks before the error. The batch that failed may have gone too. To resend the rest, run:\n\n  \
+                 unmissed webhooks resend --server={url} --status=failed --source=Stripe --since=2026-12-05T09:00:00Z --search='cus 1' --before={}",
+                webhook_id(3000),
+                url = server.url,
             )
         );
         // Two batches went, and the third broke.
         assert_eq!(server.requests_to("/api/v1/resends").len(), 4);
     }
 
+    /// A bulk resend endpoint over webhooks ...2796 to ...4999 that picks them by `before`, like
+    /// the server does, and breaks once, on the `breaks_on`th batch. Gives every ID it resent.
+    fn selecting_server(breaks_on: u64) -> (TestServer, Arc<Mutex<Vec<String>>>) {
+        let resent = Arc::new(Mutex::new(Vec::new()));
+        let log = Arc::clone(&resent);
+        let batches = Arc::new(Mutex::new(0u64));
+        let server = TestServer::start(move |request| {
+            if request.path == "/api/v1/webhooks" {
+                return Reply::json(
+                    200,
+                    json!({"webhooks": [{"id": webhook_id(4999)}], "next_before": null}),
+                );
+            }
+            let before = &request.query["before"];
+            let older: Vec<String> = (2796..5000).rev().map(webhook_id).filter(|id| id < before).collect();
+            if request.query["dry_run"] == "true" {
+                return Reply::json(
+                    200,
+                    json!({"dry_run": true, "matched": older.len(), "resent": 0, "capped": older.len() > 1000, "limit": 1000, "next_before": null, "message": ""}),
+                );
+            }
+            let mut batches = batches.lock().unwrap();
+            *batches += 1;
+            if *batches == breaks_on {
+                return Reply::json(500, json!({"message": "Server Error"}));
+            }
+            let now: Vec<String> = older.iter().take(1000).cloned().collect();
+            let capped = older.len() > 1000;
+            resent.lock().unwrap().extend(now.iter().cloned());
+            Reply::json(
+                202,
+                json!({"dry_run": false, "matched": older.len(), "resent": now.len(), "capped": capped, "limit": 1000, "next_before": if capped { json!(now.last()) } else { json!(null) }, "message": ""}),
+            )
+        });
+        (server, log)
+    }
+
     #[test]
-    fn with_json_a_bulk_resend_that_breaks_partway_says_the_same() {
-        let server = bulk_server_failing_after(2204, 1);
+    fn running_the_printed_command_resends_only_the_rest() {
+        let (server, resent) = selecting_server(2);
         let (mut out, printed, _) = captured(true, None);
+        let mut args = resend_args(Some(Status::Failed), true);
+        args.search = Some("-error".into());
 
-        let error = run(
-            &api(&server),
-            Command::Resend(resend_args(Some(Status::Failed), true)),
-            &mut out,
-        )
-        .unwrap_err();
+        let error = run(&api(&server), Command::Resend(args), &mut out).unwrap_err();
 
+        assert!(
+            error.contains("Resent 1,000 webhooks before the error. The batch that failed may have gone too."),
+            "{error}"
+        );
         let summary: Value = serde_json::from_str(&text(&printed)).unwrap();
         assert_eq!(summary["matched"], 2204);
         assert_eq!(summary["resent"], 1000);
@@ -1054,16 +1105,42 @@ mod tests {
                 .unwrap()
                 .ends_with("had a problem (500). Try again in a moment.")
         );
+
+        // --since 1h was measured once, so the count, every batch and the command use one time.
+        let sinces: Vec<String> = server
+            .requests_to("/api/v1/resends")
+            .iter()
+            .map(|request| request.query["since"].clone())
+            .collect();
+        assert!(
+            sinces.iter().all(|since| since == &sinces[0] && since.ends_with('Z')),
+            "{sinces:?}"
+        );
         let command = summary["continue"].as_str().unwrap();
-        assert!(
-            command.starts_with("unmissed webhooks resend --status failed --source Stripe --since 20"),
-            "{command}"
+        assert_eq!(
+            command,
+            format!(
+                "unmissed webhooks resend --server={} --status=failed --source=Stripe --since={} --search=-error --before={} --yes --json",
+                server.url,
+                sinces[0],
+                webhook_id(4000)
+            )
         );
-        assert!(
-            command.ends_with(&format!("--before {} --yes --json", webhook_id(4000))),
-            "{command}"
-        );
-        assert!(error.contains("Resent 1,000 webhooks before the error."), "{error}");
+
+        let cli = crate::Cli::try_parse_from(command.split_whitespace()).unwrap();
+        assert_eq!(cli.server.as_deref(), Some(server.url.as_str()));
+        let crate::Command::Webhooks(command) = cli.command else {
+            panic!("not a webhooks command");
+        };
+        let (mut out, _, _) = captured(cli.json, None);
+        run(&api(&server), command, &mut out).unwrap();
+
+        let resent = resent.lock().unwrap();
+        let mut once = resent.clone();
+        once.sort();
+        once.dedup();
+        assert_eq!(once.len(), resent.len(), "some went twice");
+        assert_eq!(resent.len(), 2204);
     }
 
     #[test]
@@ -1093,6 +1170,7 @@ mod tests {
         assert_eq!(absolute("7d", now), "2026-12-01T12:00:00Z");
         assert_eq!(absolute("2026-12-05T09:00:00Z", now), "2026-12-05T09:00:00Z");
         assert_eq!(absolute("yesterday", now), "yesterday");
+        assert_eq!(absolute("1h ", now), "2026-12-08T11:00:00Z");
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
     }
 

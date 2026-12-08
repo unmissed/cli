@@ -91,7 +91,7 @@ unmissed webhooks resend wh_01m8tg8fsmeegv9dm2v41zzgs0
 unmissed webhooks resend --status failed --since 1h
 ```
 
-Resending many first counts what matches and asks before it sends. Add `--dry-run` to only count, or `--yes` to skip the question. The count stops at 100,000, so past that it means 100,000 or more. It keeps going past the server's 1,000-a-request cap until every match is resent. If it stops partway, it says how many it resent and prints the command that resends the rest, so the ones already sent don't go twice.
+Resending many first counts what matches and asks before it sends. Add `--dry-run` to only count, or `--yes` to skip the question. The count stops at 100,000, so past that it means 100,000 or more. It keeps going past the server's 1,000-a-request cap until every match is resent. If it stops partway, it says how many it resent and prints the command that resends the rest from where it stopped, rather than from the start again. The batch it stopped on may have gone too.
 
 Every ID starts with what it's for: `src_` for a source, `dst_` for a destination and `wh_` for a webhook. Pass the wrong kind and the CLI says which kind it got before sending anything.
 

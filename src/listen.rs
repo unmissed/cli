@@ -23,6 +23,9 @@ pub struct Source {
     pub name: String,
     pub signature_scheme: Option<String>,
     pub signature_header: Option<String>,
+    /// A check is picked but no secret is saved, so every webhook gets through.
+    #[serde(default)]
+    pub signatures_unchecked: bool,
 }
 
 impl Source {
@@ -136,6 +139,19 @@ pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> 
 
 fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Result<(), String> {
     let secret_header = source.secret_header();
+    // Nothing checked an unchecked source's webhooks, so anyone could have sent them. Like the
+    // server's own deliveries, the CLI doesn't add a secret that would let them past the app.
+    let (secret, hint) = if source.signatures_unchecked {
+        (
+            None,
+            format!(
+                "This source has no secret saved, so Unmissed can't check its webhooks and the CLI won't add your secret. Save it with `unmissed sources update {} --signing-secret -`, then run this again.",
+                crate::output::clean(&source.id)
+            ),
+        )
+    } else {
+        (secret, SECRET_HINT.to_owned())
+    };
     let mut hinted = false;
     let stream_agent = http::stream_agent();
     let forward_agent = http::forwarding_agent();
@@ -190,7 +206,7 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
                                     deliver(&forward_agent, forward, &webhook, zone.as_ref(), &LOCAL_RETRY_WAITS)
                                 );
                                 if still_hidden && !hinted {
-                                    eprintln!("{SECRET_HINT}");
+                                    eprintln!("{hint}");
                                     hinted = true;
                                 }
                             }
@@ -395,6 +411,7 @@ mod tests {
             name: name.into(),
             signature_scheme: None,
             signature_header: None,
+            signatures_unchecked: false,
         }
     }
 

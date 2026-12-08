@@ -62,7 +62,7 @@ enum Command {
         forward: String,
         /// Your Supabase webhook secret, for a Supabase source. Unmissed hides it, so the CLI puts it
         /// back in the header your app checks.
-        #[arg(long, env = "UNMISSED_SECRET", hide_env_values = true)]
+        #[arg(long, env = "UNMISSED_SECRET", hide_env_values = true, allow_hyphen_values = true)]
         secret: Option<String>,
     },
     /// Find webhooks, see how they went, and resend them.

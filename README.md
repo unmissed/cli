@@ -75,7 +75,7 @@ New webhooks from Stripe go to your app as they arrive, with the body exactly as
 Unmissed never shares a Supabase source's secret, so its webhooks come with `hidden` in the secret header. Give `listen` your Supabase webhook secret and it puts the secret back before your app sees the webhook:
 
 ```sh
-unmissed listen Orders --forward http://localhost:3000/webhooks --secret <your Supabase webhook secret>
+unmissed listen Orders --forward http://localhost:3000/webhooks --secret "$SUPABASE_WEBHOOK_SECRET"
 ```
 
 To keep the secret out of your shell history, set `UNMISSED_SECRET` instead. Other sources don't need it.

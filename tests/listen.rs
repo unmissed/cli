@@ -13,20 +13,22 @@ use test_server::{Reply, TestServer};
 
 const SUPABASE: &str = "src_01m8qtdwp0f6z8p94yf18m8tf0";
 const STRIPE: &str = "src_01m8qtdwp0f6z8p94yf18m8tf1";
+const UNCHECKED: &str = "src_01m8qtdwp0f6z8p94yf18m8tf2";
 const READY: &str = "wh_01m8tg8fsmeegv9dm2v41zzgs0";
 const WEBHOOKS: [&str; 2] = ["wh_01m8tg8fsmeegv9dm2v41zzgs1", "wh_01m8tg8fsmeegv9dm2v41zzgs2"];
 
 const HINT: &str =
     "Supabase webhooks need your secret to reach your app. Run it again with --secret <your Supabase webhook secret>.";
 
-/// A server with a Supabase source and a Stripe source, each streaming two webhooks whose
-/// `x-webhook-secret` header the server hid.
+/// A server with a Supabase source, one with no secret saved, and a Stripe source, each streaming
+/// two webhooks whose `x-webhook-secret` header the server hid.
 fn server() -> TestServer {
     TestServer::start(|request| match request.path.as_str() {
         "/api/v1/sources" => Reply::json(
             200,
             json!([
-                {"id": SUPABASE, "name": "Orders", "signature_scheme": "supabase", "signature_header": "x-webhook-secret"},
+                {"id": SUPABASE, "name": "Orders", "signature_scheme": "supabase", "signature_header": "x-webhook-secret", "signatures_unchecked": false},
+                {"id": UNCHECKED, "name": "Imported", "signature_scheme": "supabase", "signature_header": "x-webhook-secret", "signatures_unchecked": true},
                 {"id": STRIPE, "name": "Stripe", "signature_scheme": "stripe", "signature_header": null},
             ]),
         ),
@@ -131,5 +133,31 @@ fn leaves_other_sources_headers_alone() {
 
     assert_eq!(forwarded_secret(&app), "hidden");
     let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains(HINT), "{stderr}");
+}
+
+#[test]
+fn takes_a_secret_that_starts_with_a_dash() {
+    let (server, app) = (server(), app());
+
+    let output = listen(&server, &app, &["Orders", "--secret", "-s3cret"], None);
+
+    assert_eq!(forwarded_secret(&app), "-s3cret");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!stderr.contains("s3cret"), "{stderr}");
+}
+
+#[test]
+fn wont_add_the_secret_to_webhooks_nothing_checked() {
+    let (server, app) = (server(), app());
+
+    let output = listen(&server, &app, &["Imported", "--secret", "s3cret"], None);
+
+    assert_eq!(forwarded_secret(&app), "hidden");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let unchecked = format!(
+        "This source has no secret saved, so Unmissed can't check its webhooks and the CLI won't add your secret. Save it with `unmissed sources update {UNCHECKED} --signing-secret -`, then run this again."
+    );
+    assert_eq!(stderr.matches(&unchecked).count(), 1, "{stderr}");
     assert!(!stderr.contains(HINT), "{stderr}");
 }

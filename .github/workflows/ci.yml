@@ -4,7 +4,7 @@ on:
     pull_request:
         branches: [main]
     push:
-        branches: [main, chore/faster-ci] # TEMPORARY: proof runs
+        branches: [main]
 
 concurrency:
     group: ci-${{ github.event.pull_request.number || github.ref }}
@@ -26,11 +26,6 @@ jobs:
               with:
                   persist-credentials: false
 
-            - uses: ./.github/actions/setup-rust
-              with:
-                  components: rustfmt
-
-            # TEMPORARY: times the path that keeps the Rust the step above left.
             - uses: ./.github/actions/setup-rust
               with:
                   components: rustfmt
@@ -95,10 +90,6 @@ jobs:
               run: |
                   echo "Docs-only change: Tests skipped." >> "$GITHUB_STEP_SUMMARY"
 
-            - uses: ./.github/actions/setup-rust
-              if: steps.changes.outputs.code != 'false'
-
-            # TEMPORARY: times the path that keeps the Rust the step above left.
             - uses: ./.github/actions/setup-rust
               if: steps.changes.outputs.code != 'false'
 

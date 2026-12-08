@@ -18,7 +18,7 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use crate::api::{Api, Auth, Call, OLDER_SERVER};
-use crate::auth::Store;
+use crate::auth::{SignIn, Store};
 use crate::output::{Output, or_dash};
 
 /// Unmissed from your terminal: send webhooks to the app on your machine, find and resend them,
@@ -96,7 +96,14 @@ fn run(cli: Cli) -> Result<(), String> {
     let token = cli.token.filter(|token| !token.trim().is_empty());
 
     match cli.command {
-        Command::Login { url, no_browser } => login(&Store::from_env()?, url.or(server), no_browser, &mut out),
+        Command::Login { url, no_browser } => login(
+            &Store::from_env()?,
+            url.or(server),
+            no_browser,
+            // Only the environment's token outlasts this command. One passed with --token doesn't.
+            std::env::var("UNMISSED_TOKEN").is_ok_and(|token| !token.trim().is_empty()),
+            &mut out,
+        ),
         Command::Logout => logout(&Store::from_env()?, server, token.is_some(), &mut out),
         Command::Whoami => whoami(&connect(server, token, Store::from_env)?, &mut out),
         Command::Listen { .. } if out.json => {
@@ -160,7 +167,16 @@ fn connect(
     })
 }
 
-fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Output) -> Result<(), String> {
+/// Said after `login` when a token is set, since the token wins over the sign-in just made.
+const TOKEN_STILL_SET: &str = "UNMISSED_TOKEN is set, so commands go on using that token, not this sign-in. To use this sign-in, run `unset UNMISSED_TOKEN`.";
+
+fn login(
+    store: &Store,
+    server: Option<String>,
+    no_browser: bool,
+    token_set: bool,
+    out: &mut Output,
+) -> Result<(), String> {
     let server = match server {
         Some(server) => login::server_url(&server)?,
         None => store.load()?.default.ok_or(
@@ -177,8 +193,13 @@ fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Outp
         eprintln!("Waiting for you to finish in the browser...");
     })?;
 
+    signed_in(store, &server, &sign_in, token_set, out)
+}
+
+/// Says who `login` signed in as, and with what access.
+fn signed_in(store: &Store, server: &str, sign_in: &SignIn, token_set: bool, out: &mut Output) -> Result<(), String> {
     let api = Api {
-        server: server.clone(),
+        server: server.to_owned(),
         auth: Auth::SignIn(store.clone()),
     };
     let me = match api.send(&Call::get("/api/v1/me")) {
@@ -188,6 +209,10 @@ fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Outp
     };
     if out.json {
         out.print_json(&json!({ "server": server, "scope": sign_in.scope, "me": me }));
+        // On stderr, so a script reading the JSON still gets only the JSON.
+        if token_set {
+            eprintln!("{TOKEN_STILL_SET}");
+        }
         return Ok(());
     }
 
@@ -205,6 +230,9 @@ fn login(store: &Store, server: Option<String>, no_browser: bool, out: &mut Outp
         ));
     } else {
         out.line(format!("Signed in to {server}{who}."));
+    }
+    if token_set {
+        out.line(TOKEN_STILL_SET);
     }
 
     Ok(())
@@ -439,6 +467,36 @@ mod tests {
             error,
             "Say which server this token is for. Set UNMISSED_URL or pass --server, like https://hooks.example.com."
         );
+    }
+
+    #[test]
+    fn logging_in_with_a_token_set_says_the_token_still_wins() {
+        let server = me("full", "oauth_client");
+        let sign_in = auth::test_sign_in(&server.url, auth::now() + 3600);
+        let (_dir, store) = auth::test_store_with(sign_in.clone());
+
+        let (mut out, printed, _) = captured(false, None);
+        signed_in(&store, &server.url, &sign_in, true, &mut out).unwrap();
+        assert_eq!(
+            text(&printed),
+            format!(
+                "Signed in to {} as sam@example.com.\nUNMISSED_TOKEN is set, so commands go on using that token, not this sign-in. To use this sign-in, run `unset UNMISSED_TOKEN`.\n",
+                server.url
+            )
+        );
+
+        let (mut out, printed, _) = captured(false, None);
+        signed_in(&store, &server.url, &sign_in, false, &mut out).unwrap();
+        assert_eq!(
+            text(&printed),
+            format!("Signed in to {} as sam@example.com.\n", server.url)
+        );
+
+        // A script reading the JSON gets only the JSON.
+        let (mut out, printed, _) = captured(true, None);
+        signed_in(&store, &server.url, &sign_in, true, &mut out).unwrap();
+        let printed: Value = serde_json::from_str(&text(&printed)).unwrap();
+        assert_eq!(printed["me"]["email"], "sam@example.com");
     }
 
     #[test]

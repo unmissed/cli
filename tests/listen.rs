@@ -201,6 +201,47 @@ fn wont_add_the_secret_to_webhooks_nothing_checked() {
 }
 
 #[test]
+fn stops_adding_the_secret_once_it_is_removed_from_the_source() {
+    // The secret is removed while the first stream runs, so the source reads as unchecked from
+    // then on. The second stream sends one more webhook, and the third finds the source gone.
+    let server = TestServer::start(|request| match request.path.as_str() {
+        "/api/v1/sources" => Reply::json(
+            200,
+            json!([{"id": SUPABASE, "name": "Orders", "signature_scheme": "supabase", "signature_header": "x-webhook-secret", "signatures_unchecked": false}]),
+        ),
+        path if path == format!("/api/v1/sources/{SUPABASE}") => Reply::json(
+            200,
+            json!({"id": SUPABASE, "name": "Orders", "signature_scheme": "supabase", "signature_header": "x-webhook-secret", "signatures_unchecked": true}),
+        ),
+        _ => match request.query.get("after").map(String::as_str) {
+            None => stream(vec![webhook(WEBHOOKS[0])]),
+            Some(after) if after == WEBHOOKS[0] => stream(vec![webhook(WEBHOOKS[1])]),
+            Some(_) => Reply::json(404, json!({"message": "Not Found"})),
+        },
+    });
+    let app = app();
+
+    let output = listen(&server, &app, &["Orders", "--secret", "s3cret"], None);
+
+    let secrets: Vec<String> = app
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|request| request.headers["x-webhook-secret"].clone())
+        .collect();
+    assert_eq!(secrets, ["s3cret", "hidden"]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("This source has no secret saved, so Unmissed can't check its webhooks and the CLI won't add your secret.")
+            .count(),
+        1,
+        "{stderr}"
+    );
+}
+
+#[test]
 fn picks_up_from_the_last_cursor_after_a_drop() {
     // The second webhook committed late, so its ID is lower but its cursor comes later. The third
     // arrives while the server catches up, with no cursor.

@@ -1,6 +1,6 @@
 [package]
 name = "unmissed-cli"
-version = "0.5.1"
+version = "0.5.2"
 edition = "2024"
 rust-version = "1.99"
 description = "Unmissed from your terminal: send webhooks to your app, find and resend them, and set up sources."

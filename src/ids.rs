@@ -138,9 +138,3 @@ mod tests {
         );
     }
 }
-
-// TEMPORARY: forced Clippy failure for the CI proof.
-#[allow(dead_code)]
-fn forced_ci_failure() {
-    let unused = 1;
-}

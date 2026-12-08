@@ -72,6 +72,14 @@ unmissed listen Stripe --forward http://localhost:3000/webhooks
 
 New webhooks from Stripe go to your app as they arrive, with the body exactly as sent and the sender's headers, so signature checks still pass. Rejected webhooks and duplicates are skipped. Viewers and read-only sign-ins can't listen.
 
+Unmissed never shares a Supabase source's secret, so its webhooks come with `hidden` in the secret header. Give `listen` your Supabase webhook secret and it puts the secret back before your app sees the webhook:
+
+```sh
+unmissed listen Orders --forward http://localhost:3000/webhooks --secret "$SUPABASE_WEBHOOK_SECRET"
+```
+
+To keep the secret out of your shell history, set `UNMISSED_SECRET` instead. Other sources don't need it.
+
 ## Find and resend webhooks
 
 ```sh

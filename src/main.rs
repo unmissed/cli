@@ -60,6 +60,10 @@ enum Command {
         /// Where your app takes webhooks, like http://localhost:3000/webhooks.
         #[arg(long, short)]
         forward: String,
+        /// Your Supabase webhook secret, for a Supabase source. Unmissed hides it, so the CLI puts it
+        /// back in the header your app checks.
+        #[arg(long, env = "UNMISSED_SECRET", hide_env_values = true, allow_hyphen_values = true)]
+        secret: Option<String>,
     },
     /// Find webhooks, see how they went, and resend them.
     #[command(subcommand)]
@@ -98,9 +102,16 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Listen { .. } if out.json => {
             Err("`unmissed listen` doesn't have JSON output. Run it without --json.".to_owned())
         }
-        Command::Listen { source, forward } => {
-            listen::run(&connect(server, token, Store::from_env)?, source.as_deref(), &forward)
-        }
+        Command::Listen {
+            source,
+            forward,
+            secret,
+        } => listen::run(
+            &connect(server, token, Store::from_env)?,
+            source.as_deref(),
+            &forward,
+            secret.as_deref().filter(|secret| !secret.is_empty()),
+        ),
         Command::Webhooks(command) => webhooks::run(&connect(server, token, Store::from_env)?, command, &mut out),
         Command::Sources { command } => sources::run(
             &connect(server, token, Store::from_env)?,

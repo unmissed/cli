@@ -21,9 +21,30 @@ use crate::{http, ids};
 pub struct Source {
     pub id: String,
     pub name: String,
+    pub signature_scheme: Option<String>,
+    pub signature_header: Option<String>,
+    /// A check is picked but no secret is saved, so every webhook gets through.
+    #[serde(default)]
+    pub signatures_unchecked: bool,
 }
 
-#[derive(Deserialize)]
+impl Source {
+    /// The header a Supabase source's secret comes in.
+    fn secret_header(&self) -> Option<&str> {
+        self.signature_header
+            .as_deref()
+            .filter(|_| self.signature_scheme.as_deref() == Some("supabase"))
+    }
+}
+
+/// What the server stores and streams in place of a Supabase source's secret, so the secret never
+/// leaves it. Its own deliveries put the secret back, and `listen` does the same with `--secret`.
+const HIDDEN: &str = "hidden";
+
+const SECRET_HINT: &str =
+    "Supabase webhooks need your secret to reach your app. Run it again with --secret <your Supabase webhook secret>.";
+
+#[derive(Clone, Deserialize)]
 struct Webhook {
     id: String,
     method: String,
@@ -52,11 +73,11 @@ const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
 /// Waits before each retry when the local app can't be reached, like while it restarts on save.
 const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
-pub fn run(api: &Api, wanted: Option<&str>, forward: &str) -> Result<(), String> {
+pub fn run(api: &Api, wanted: Option<&str>, forward: &str, secret: Option<&str>) -> Result<(), String> {
     let sources = sources(api)?;
     let source = pick(&sources, wanted)?;
 
-    listen(api, &source, forward)
+    listen(api, &source, forward, secret)
 }
 
 /// The sources' IDs and names.
@@ -116,7 +137,22 @@ pub fn pick(sources: &[Source], wanted: Option<&str>) -> Result<Source, String> 
         })
 }
 
-fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
+fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Result<(), String> {
+    let secret_header = source.secret_header();
+    // Nothing checked an unchecked source's webhooks, so anyone could have sent them. Like the
+    // server's own deliveries, the CLI doesn't add a secret that would let them past the app.
+    let (secret, hint) = if source.signatures_unchecked {
+        (
+            None,
+            format!(
+                "This source has no secret saved, so Unmissed can't check its webhooks and the CLI won't add your secret. Save it with `unmissed sources update {} --signing-secret -`, then run this again.",
+                crate::output::clean(&source.id)
+            ),
+        )
+    } else {
+        (secret, SECRET_HINT.to_owned())
+    };
+    let mut hinted = false;
     let stream_agent = http::stream_agent();
     let forward_agent = http::forwarding_agent();
     // Without tz data, or with a bad TZDIR, times fall back to UTC rather than stopping the CLI.
@@ -154,7 +190,7 @@ fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
                             );
                         }
                         "webhook" => match serde_json::from_str::<Webhook>(&event.data) {
-                            Ok(webhook) => {
+                            Ok(mut webhook) => {
                                 handled.retain(|(_, at)| at.elapsed() < REMEMBER_HANDLED);
                                 if handled.iter().any(|(id, _)| *id == webhook.id) {
                                     continue;
@@ -163,10 +199,16 @@ fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
                                 // A webhook that committed late has a lower ID, and mustn't move
                                 // the resume point back. Webhook IDs sort as plain text.
                                 after = after.max(Some(webhook.id.clone()));
+                                let still_hidden =
+                                    secret_header.is_some_and(|header| restore_secret(&mut webhook, header, secret));
                                 println!(
                                     "{}",
                                     deliver(&forward_agent, forward, &webhook, zone.as_ref(), &LOCAL_RETRY_WAITS)
                                 );
+                                if still_hidden && !hinted {
+                                    eprintln!("{hint}");
+                                    hinted = true;
+                                }
                             }
                             Err(error) => eprintln!("Skipped a webhook the CLI couldn't read: {error}"),
                         },
@@ -198,6 +240,24 @@ fn listen(api: &Api, source: &Source, forward: &str) -> Result<(), String> {
         thread::sleep(wait);
         wait = (wait * 2).min(MAX_RECONNECT_WAIT);
     }
+}
+
+/// Puts `secret` back in `header`, where the server hid it, on a webhook that will be forwarded.
+/// Says whether the header is still hidden because no secret was given.
+fn restore_secret(webhook: &mut Webhook, header: &str, secret: Option<&str>) -> bool {
+    if webhook.rejection.is_some() || webhook.duplicate_of.is_some() {
+        return false;
+    }
+    let mut still_hidden = false;
+    for (name, value) in &mut webhook.headers {
+        if name.eq_ignore_ascii_case(header) && value == HIDDEN {
+            match secret {
+                Some(secret) => secret.clone_into(value),
+                None => still_hidden = true,
+            }
+        }
+    }
+    still_hidden
 }
 
 /// Whether a token that expired at `expires_at` has run out, or nearly has.
@@ -345,17 +405,18 @@ mod tests {
     const GITHUB: &str = "src_01m8qtdwp0f6z8p94yf18m8tf1";
     const WEBHOOK: &str = "wh_01m8tg8fsmeegv9dm2v41zzgs0";
 
+    fn source(id: &str, name: &str) -> Source {
+        Source {
+            id: id.into(),
+            name: name.into(),
+            signature_scheme: None,
+            signature_header: None,
+            signatures_unchecked: false,
+        }
+    }
+
     fn sources() -> Vec<Source> {
-        vec![
-            Source {
-                id: STRIPE.into(),
-                name: "Stripe".into(),
-            },
-            Source {
-                id: GITHUB.into(),
-                name: "GitHub".into(),
-            },
-        ]
+        vec![source(STRIPE, "Stripe"), source(GITHUB, "GitHub")]
     }
 
     #[test]
@@ -423,13 +484,9 @@ mod tests {
             server: server.url.clone(),
             auth: Auth::SignIn(store),
         };
-        let source = Source {
-            id: STRIPE.into(),
-            name: "Stripe".into(),
-        };
         let started = Instant::now();
 
-        let error = listen(&api, &source, "http://127.0.0.1:9/webhooks").unwrap_err();
+        let error = listen(&api, &source(STRIPE, "Stripe"), "http://127.0.0.1:9/webhooks", None).unwrap_err();
 
         assert_eq!(error, "There's no source Stripe. It may have been deleted.");
         let streams = server.requests_to(&format!("/api/v1/sources/{STRIPE}/stream"));
@@ -493,6 +550,45 @@ mod tests {
         assert!(skipped.contains(&"x-hop".to_owned()));
         assert!(skipped.contains(&"connection".to_owned()));
         assert!(!skipped.contains(&"x-kept".to_owned()));
+    }
+
+    #[test]
+    fn only_a_supabase_source_has_a_secret_header() {
+        let mut supabase = source(STRIPE, "Orders");
+        supabase.signature_header = Some("x-webhook-secret".into());
+        assert_eq!(supabase.secret_header(), None);
+        supabase.signature_scheme = Some("supabase".into());
+        assert_eq!(supabase.secret_header(), Some("x-webhook-secret"));
+        supabase.signature_scheme = Some("github".into());
+        assert_eq!(supabase.secret_header(), None);
+    }
+
+    #[test]
+    fn puts_the_secret_back_only_where_the_server_hid_it() {
+        let mut hidden = webhook();
+        hidden.headers.push(("X-Webhook-Secret".into(), HIDDEN.into()));
+        hidden.headers.push(("X-Other".into(), HIDDEN.into()));
+
+        let mut restored = hidden.headers.clone();
+        restored[3].1 = "s3cret".into();
+        let mut with_secret = hidden.clone();
+        assert!(!restore_secret(&mut with_secret, "x-webhook-secret", Some("s3cret")));
+        assert_eq!(with_secret.headers, restored);
+
+        let mut without = hidden.clone();
+        assert!(restore_secret(&mut without, "x-webhook-secret", None));
+        assert_eq!(without.headers, hidden.headers);
+
+        // The sender's own value was never hidden, so it's left as it came.
+        let mut sent = webhook();
+        sent.headers.push(("x-webhook-secret".into(), "theirs".into()));
+        assert!(!restore_secret(&mut sent, "x-webhook-secret", Some("s3cret")));
+        assert_eq!(sent.headers[3].1, "theirs");
+
+        // A rejected webhook isn't forwarded, so it needs no secret and no hint.
+        let mut rejected = hidden.clone();
+        rejected.rejection = Some("The secret header doesn't match.".into());
+        assert!(!restore_secret(&mut rejected, "x-webhook-secret", None));
     }
 
     #[test]

@@ -26,8 +26,9 @@ jobs:
               with:
                   persist-credentials: false
 
-            - name: Install the latest stable Rust
-              run: rustup toolchain install stable --profile minimal --component rustfmt --no-self-update && rustup default stable
+            - uses: ./.github/actions/setup-rust
+              with:
+                  components: rustfmt
 
             - run: cargo fmt --check
 
@@ -40,16 +41,30 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+                  fetch-depth: 2
 
-            - name: Install the latest stable Rust
-              run: rustup toolchain install stable --profile minimal --component clippy --no-self-update && rustup default stable
+            # A docs-only pull request skips the rest of this job, so the job still succeeds.
+            - id: changes
+              uses: ./.github/actions/changes
+
+            - name: Skip a docs-only change
+              if: steps.changes.outputs.code == 'false'
+              run: |
+                  echo "Docs-only change: Clippy skipped." >> "$GITHUB_STEP_SUMMARY"
+
+            - uses: ./.github/actions/setup-rust
+              if: steps.changes.outputs.code != 'false'
+              with:
+                  components: clippy
 
             # Only main saves the cache, so a pull request can't change what later runs restore.
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              if: steps.changes.outputs.code != 'false'
               with:
                   save-if: ${{ github.ref == 'refs/heads/main' }}
 
             - run: cargo clippy --locked --all-targets -- -D warnings
+              if: steps.changes.outputs.code != 'false'
 
     test:
         name: Tests (${{ matrix.os }})
@@ -64,15 +79,27 @@ jobs:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
+                  fetch-depth: 2
 
-            - name: Install the latest stable Rust
-              run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+            # A docs-only pull request skips the rest of this job, so the job still succeeds.
+            - id: changes
+              uses: ./.github/actions/changes
+
+            - name: Skip a docs-only change
+              if: steps.changes.outputs.code == 'false'
+              run: |
+                  echo "Docs-only change: Tests skipped." >> "$GITHUB_STEP_SUMMARY"
+
+            - uses: ./.github/actions/setup-rust
+              if: steps.changes.outputs.code != 'false'
 
             - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+              if: steps.changes.outputs.code != 'false'
               with:
                   save-if: ${{ github.ref == 'refs/heads/main' }}
 
             - run: cargo test --locked --no-fail-fast
+              if: steps.changes.outputs.code != 'false'
 
     plan:
         name: Release plan
@@ -80,13 +107,16 @@ jobs:
         permissions:
             contents: read
         outputs:
-            changed: ${{ steps.changes.outputs.changed }}
+            changed: ${{ steps.changes.outputs.release }}
             matrix: ${{ steps.plan.outputs.matrix }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   persist-credentials: false
                   fetch-depth: 2
+
+            - id: changes
+              uses: ./.github/actions/changes
 
             # The build job repeats build-setup.yml's step, because a workflow can't include steps from a file.
             - name: Check the build sets up Rust as the release does
@@ -95,30 +125,6 @@ jobs:
                   build=$(yq -o=json -I=0 '.jobs.build.steps[] | select(.name == "Install the latest stable Rust")' .github/workflows/ci.yml)
                   [[ -n $release ]]
                   diff <(echo "$release") <(echo "$build")
-
-            # A pull request's checkout is a merge commit, so its first parent is main.
-            - id: changes
-              name: Find release changes
-              env:
-                  EVENT: ${{ github.event_name }}
-                  BEFORE: ${{ github.event.before }}
-              run: |
-                  base=HEAD^1
-                  if [[ $EVENT == push ]]; then
-                      base=$BEFORE
-                      if [[ $BEFORE =~ ^0+$ ]] || ! git fetch --quiet --depth=1 origin "$BEFORE"; then
-                          echo "changed=true" >> "$GITHUB_OUTPUT"
-                          exit 0
-                      fi
-                  fi
-                  pattern='^(Cargo\.toml$|Cargo\.lock$|dist-workspace\.toml$|rust-toolchain(\.toml)?$|\.cargo/|\.github/build-setup\.yml$|\.github/workflows/)'
-                  if ! files=$(git diff --name-only --no-renames "$base" HEAD); then
-                      echo "changed=true" >> "$GITHUB_OUTPUT"
-                  elif grep -qE "$pattern" <<<"$files"; then
-                      echo "changed=true" >> "$GITHUB_OUTPUT"
-                  else
-                      echo "changed=false" >> "$GITHUB_OUTPUT"
-                  fi
 
             - name: Install dist
               run: |
@@ -139,6 +145,7 @@ jobs:
         name: Release build (${{ join(matrix.targets, ', ') }})
         needs: plan
         # Builds unless the plan found no release changes, so a missing answer still builds.
+        # A docs-only pull request changes no release file, so it skips this job without starting a runner.
         if: needs.plan.outputs.changed != 'false'
         strategy:
             fail-fast: false
@@ -183,12 +190,36 @@ jobs:
         permissions:
             actions: read
         steps:
-            - name: Fail if any check failed
+            # Every job must succeed. Only the release build may skip, when the plan ran and found no release changes.
+            - name: Fail if any check failed or was skipped when it should have run
               env:
-                  RESULTS: ${{ join(needs.*.result, ' ') }}
+                  FORMAT: ${{ needs.fmt.result }}
+                  CLIPPY: ${{ needs.clippy.result }}
+                  TESTS: ${{ needs.test.result }}
+                  PLAN: ${{ needs.plan.result }}
+                  BUILD: ${{ needs.build.result }}
+                  RELEASE: ${{ needs.plan.outputs.changed }}
               run: |
-                  echo "Results: $RESULTS"
-                  [[ ! $RESULTS =~ failure|cancelled ]]
+                  release_optional=false
+                  if [[ $PLAN == success && $RELEASE == false ]]; then
+                      release_optional=true
+                  fi
+
+                  failed=false
+                  check() {
+                      local name=$1 result=$2 optional=$3
+                      echo "$name: $result"
+                      if [[ $result != success && ! ($result == skipped && $optional == true) ]]; then
+                          echo "::error::$name: $result, but it had to succeed."
+                          failed=true
+                      fi
+                  }
+                  check Format "$FORMAT" false
+                  check Clippy "$CLIPPY" false
+                  check Tests "$TESTS" false
+                  check "Release plan" "$PLAN" false
+                  check "Release build" "$BUILD" "$release_optional"
+                  [[ $failed == false ]]
 
             # A matrix job GitHub cancelled for want of a runner can still leave the matrix's result at success.
             - name: Fail if any job didn't succeed

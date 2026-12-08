@@ -28,7 +28,7 @@ cargo test
 
 `cargo fmt` fixes the formatting. On macOS, if the build can't find the system SDK, run `export SDKROOT=$(xcrun --show-sdk-path)` first.
 
-CI also runs `dist plan`, and builds every release target when a pull request changes `Cargo.toml`, `Cargo.lock`, the dist config, the toolchain or a workflow.
+CI also runs `dist plan`, and builds every release target when a pull request changes `Cargo.toml`, `Cargo.lock`, the dist config, the toolchain, a workflow or an action in `.github/actions/`. A pull request that changes only Markdown, images, `LICENSE` or GitHub's issue and pull request templates skips the work in Clippy and the tests: those jobs still start and succeed, but stop after the check. It changes no release file, so the release builds don't start. `.github/actions/changes/action.yml` lists those paths. Jobs use the runner's Rust when it's a stable release at least as new as `rust-version`, and install the latest stable otherwise.
 
 ## Releases
 

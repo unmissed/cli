@@ -1,0 +1,63 @@
+name: Find what changed
+description: Says whether a run needs the code checks and the release builds. Anything it can't tell counts as a change. Needs a checkout with fetch-depth 2.
+
+outputs:
+    code:
+        description: false only for a pull request that changes nothing but docs paths, so the code checks can skip.
+        value: ${{ steps.changes.outputs.code }}
+    release:
+        description: false only when the changed files are known and none of them is a release file.
+        value: ${{ steps.changes.outputs.release }}
+
+runs:
+    using: composite
+    steps:
+        # A pull request's checkout is a merge commit, so its first parent is main.
+        # A push to main always runs the code checks, and builds the release targets only when a release file changed.
+        - id: changes
+          name: Find what changed
+          shell: bash
+          env:
+              EVENT: ${{ github.event_name }}
+              BEFORE: ${{ github.event.before }}
+          run: |
+              code=true
+              release=true
+              base=
+              if [[ $EVENT == pull_request ]]; then
+                  if git rev-parse --verify --quiet 'HEAD^2' > /dev/null; then
+                      base='HEAD^1'
+                  fi
+              elif [[ $EVENT == push && ! $BEFORE =~ ^0*$ ]] && git fetch --quiet --depth=1 origin "$BEFORE"; then
+                  base=$BEFORE
+              fi
+
+              # Files that can't change the build, the tests or the release: the license, Markdown and images
+              # at the top or under docs/, and GitHub's issue and pull request templates.
+              docs='^(LICENSE|[^/]+\.(md|png|jpe?g|gif|svg|webp)|docs/.+\.(md|png|jpe?g|gif|svg|webp)|\.github/[^/]+\.md|\.github/ISSUE_TEMPLATE/.+)$'
+              # Git quotes a path with unusual characters, so a leading quote counts as a release file.
+              release_files='^("|Cargo\.toml$|Cargo\.lock$|dist-workspace\.toml$|rust-toolchain(\.toml)?$|\.cargo/|\.github/build-setup\.yml$|\.github/workflows/|\.github/actions/)'
+
+              # grep exits 1 when no line matches and 2 on an error, and an error keeps the default.
+              if [[ -n $base ]] && files=$(git -c core.quotePath=false diff --name-only --no-renames "$base" HEAD) && [[ -n $files ]]; then
+                  echo "Changed files:"
+                  echo "$files"
+                  if [[ $EVENT == pull_request ]]; then
+                      if grep -vE "$docs" <<<"$files" > /dev/null; then
+                          :
+                      elif (($? == 1)); then
+                          code=false
+                      fi
+                  fi
+                  if grep -E "$release_files" <<<"$files" > /dev/null; then
+                      :
+                  elif (($? == 1)); then
+                      release=false
+                  fi
+              else
+                  echo "Couldn't tell which files changed, so every check runs."
+              fi
+
+              echo "code=$code release=$release"
+              echo "code=$code" >> "$GITHUB_OUTPUT"
+              echo "release=$release" >> "$GITHUB_OUTPUT"

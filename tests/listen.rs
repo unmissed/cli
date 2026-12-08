@@ -255,21 +255,24 @@ fn picks_up_where_the_stream_started_before_any_webhook() {
 }
 
 #[test]
-fn picks_up_after_the_highest_webhook_when_the_server_turns_down_the_cursor() {
+fn keeps_going_without_a_replay_when_the_server_turns_down_the_cursor() {
+    const NEW: &str = "wh_01m8tg8fsmeegv9dm2v41zzgs3";
     let server = dropping_server(
         vec![
             with_cursor(webhook(WEBHOOKS[0]), json!("Y3Vyc29yLTE")),
             with_cursor(webhook(WEBHOOKS[1]), json!("Y3Vyc29yLTI")),
         ],
-        |request| {
-            if request.query.contains_key("cursor") {
-                Reply::json(
-                    422,
-                    json!({"message": "That isn't a cursor this server gave out.", "errors": {"cursor": ["That isn't a cursor this server gave out. Leave it out to listen from now on."]}}),
-                )
-            } else {
-                source_gone()
-            }
+        |request| match request.query.get("cursor").map(String::as_str) {
+            Some("Y3Vyc29yLTI") => Reply::json(
+                422,
+                json!({"message": "That isn't a cursor this server gave out.", "errors": {"cursor": ["That isn't a cursor this server gave out. Leave it out to listen from now on."]}}),
+            ),
+            // Picking up after `after` sends the last minute again, with no cursor while it does.
+            None => stream(vec![
+                with_cursor(webhook(WEBHOOKS[1]), Value::Null),
+                with_cursor(webhook(NEW), json!("Y3Vyc29yLTM")),
+            ]),
+            Some(_) => source_gone(),
         },
     );
     let app = app();
@@ -280,10 +283,35 @@ fn picks_up_after_the_highest_webhook_when_the_server_turns_down_the_cursor() {
     assert_eq!(output.status.code(), Some(1));
     assert!(stderr.ends_with(GONE), "{stderr}");
     assert!(!stderr.contains("cursor"), "{stderr}");
-    assert_eq!(app.requests.lock().unwrap().len(), 2);
+    assert_eq!(app.requests.lock().unwrap().len(), 3);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for id in [WEBHOOKS[0], WEBHOOKS[1], NEW] {
+        assert_eq!(stdout.matches(&format!("POST {id}  → 200")).count(), 1, "{stdout}");
+    }
     let streams = streams(&server);
-    assert_eq!(streams.len(), 3);
+    assert_eq!(streams.len(), 4);
     assert_eq!(streams[1].query["cursor"], "Y3Vyc29yLTI");
     assert!(!streams[2].query.contains_key("cursor"), "{:?}", streams[2].query);
     assert_eq!(streams[2].query["after"], WEBHOOKS[1]);
+    assert_eq!(streams[3].query["cursor"], "Y3Vyc29yLTM");
+    assert_eq!(streams[3].query["after"], NEW);
+}
+
+#[test]
+fn leaves_out_a_cursor_too_long_to_send_back() {
+    let server = dropping_server(
+        vec![
+            with_cursor(webhook(WEBHOOKS[0]), json!("Y3Vyc29yLTE")),
+            with_cursor(webhook(WEBHOOKS[1]), json!("A".repeat(5000))),
+        ],
+        |_| source_gone(),
+    );
+
+    let output = listen(&server, &app(), &["Stripe"], None);
+
+    assert_eq!(output.status.code(), Some(1));
+    let streams = streams(&server);
+    assert_eq!(streams.len(), 2);
+    assert!(!streams[1].query.contains_key("cursor"), "{:?}", streams[1].query);
+    assert_eq!(streams[1].query["after"], WEBHOOKS[1]);
 }

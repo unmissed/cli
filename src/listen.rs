@@ -73,6 +73,8 @@ const SKIPPED_HEADERS: [&str; 9] = [
 
 const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
 const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
+/// A cursor grows with the transactions open on the server, and a URL only carries so much.
+const MAX_CURSOR: usize = 4096;
 /// Waits before each retry when the local app can't be reached, like while it restarts on save.
 const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
@@ -202,8 +204,10 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
                         "webhook" => match serde_json::from_str::<Webhook>(&event.data) {
                             Ok(mut webhook) => {
                                 // A catch-up after `after` sends no cursor, so the last one holds.
+                                // One too long to send back is dropped rather than kept, since an
+                                // older one would send everything since again.
                                 if let Some(next) = webhook.cursor.take() {
-                                    cursor = Some(next);
+                                    cursor = Some(next).filter(|next| next.len() <= MAX_CURSOR);
                                 }
                                 handled.retain(|(_, at)| at.elapsed() < REMEMBER_HANDLED);
                                 if handled.iter().any(|(id, _)| *id == webhook.id) {

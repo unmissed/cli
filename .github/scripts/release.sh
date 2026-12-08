@@ -110,16 +110,20 @@ body=$(mktemp)
 
 if ! url=$(gh pr create --repo "$repo" --base main --head "$branch" --title "Release $version" --body-file "$body"); then
     rm -f "$body"
-    git push --quiet origin --delete "$branch" || true
-    fail "Couldn't open the pull request, so the branch $branch was deleted again. Try again."
+    if git push --quiet origin --delete "$branch"; then
+        fail "Couldn't open the pull request, so the branch $branch was deleted again. Try again."
+    fi
+    fail "Couldn't open the pull request, or delete the branch $branch. Delete it with git push origin --delete $branch, then try again."
 fi
 rm -f "$body"
 number=${url##*/}
 
 if ! gh pr merge "$number" --repo "$repo" --auto --squash --match-head-commit "$bump" \
     --subject "Release $version (#$number)" --body "Sets the version to $version."; then
-    gh pr close "$number" --repo "$repo" --delete-branch --comment "Couldn't turn on auto-merge, so this release stopped." || true
-    fail "Couldn't turn on auto-merge for $url, so it was closed. Try again."
+    if gh pr close "$number" --repo "$repo" --delete-branch --comment "Couldn't turn on auto-merge, so this release stopped."; then
+        fail "Couldn't turn on auto-merge for $url, so it was closed and its branch deleted. Try again."
+    fi
+    fail "Couldn't turn on auto-merge for $url, or close it. Close it and delete its branch with gh pr close $number -R $repo --delete-branch, then try again."
 fi
 
 echo

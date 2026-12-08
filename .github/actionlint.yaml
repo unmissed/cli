@@ -3,6 +3,10 @@ paths:
     .github/workflows/release.yml:
         ignore:
             - 'shellcheck reported issue in this script: SC\d+:(info|style):'
+    # actionlint 1.7.12 doesn't know concurrency's queue key yet (rhysd/actionlint#654).
+    .github/workflows/tag-release.yml:
+        ignore:
+            - 'unexpected key "queue" for "concurrency" section'
 self-hosted-runner:
     # Blacksmith's runners.
     labels:

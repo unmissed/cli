@@ -26,6 +26,15 @@ after=$(package_version "$commit")
 [[ $before != "$after" ]] || not_a_release "the version stays $after."
 bash "$(dirname "$0")/version-only.sh" "$parent" "$commit" || not_a_release "it changes more than the version."
 
+# A release only moves forward: an older version would replace the newer Homebrew formula.
+# shellcheck source=.github/scripts/semver.sh
+source "$(dirname "$0")/semver.sh"
+semver='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?$'
+if [[ ! $before =~ $semver || ! $after =~ $semver ]] || (($(compare_versions "$after" "$before") <= 0)); then
+    echo "::error::$commit changes the version from $before to $after, which isn't a newer semver version, so it isn't released. Release a version newer than $before." >&2
+    exit 1
+fi
+
 tag=v$after
 existing=$(git ls-remote origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{print $1}' | tail -1)
 if [[ -n $existing ]]; then

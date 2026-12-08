@@ -134,6 +134,11 @@ jobs:
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y
             echo "$HOME/.cargo/bin" >> $GITHUB_PATH
           fi
+      - name: "Check the release is a tag on main"
+        run: "bash .github/scripts/release-guard.sh"
+        shell: "bash"
+        env:
+          "TAG": "${{ needs.plan.outputs.tag }}"
       - name: "Install the latest stable Rust"
         run: "rustup update stable --no-self-update && rustup default stable"
       - name: Install dist

@@ -14,8 +14,9 @@ publish-jobs = ["homebrew"]
 install-path = "~/.local/bin"
 # CI runs `dist plan` on pull requests, so the release workflow doesn't run for them.
 pr-run-mode = "skip"
-# The Publish workflow starts the release once it has merged the version bump and tagged it,
+# The Tag release workflow starts the release once it has tagged a merged version bump,
 # because a tag pushed with a workflow's own token doesn't start other workflows.
+# build-setup.yml stops any run that isn't a tag on main before it builds.
 dispatch-releases = true
 # Build jobs get a read-only token and sign what they build.
 github-attestations = true

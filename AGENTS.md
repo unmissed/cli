@@ -14,7 +14,7 @@ The `unmissed` command-line tool for an [Unmissed](https://github.com/unmissed/u
 - `src/output.rs`: text and `--json` output.
 - `src/test_server.rs`: a small HTTP and TLS server the tests run the CLI against.
 - `tests/`: tests that run the built binary.
-- `dist-workspace.toml`, `.github/build-setup.yml` and `.github/workflows/release.yml`: the release setup. `.github/workflows/publish.yml` and `.github/scripts/` cut a release in one step. See [RELEASING.md](RELEASING.md).
+- `dist-workspace.toml`, `.github/build-setup.yml` and `.github/workflows/release.yml`: the release setup. `.github/scripts/release.sh` and `.github/workflows/tag-release.yml` cut a release in one step. See [RELEASING.md](RELEASING.md).
 
 ## Checks
 
@@ -32,7 +32,7 @@ CI also runs `dist plan`, and builds every release target when a pull request ch
 
 ## Releases
 
-`gh workflow run publish.yml -R unmissed/cli -f version=0.5.2` releases the CLI in one step. It merges a pull request that bumps the version, tags it `v0.5.2`, then runs the Release workflow. That workflow builds the CLI with dist for Apple silicon Macs and for Linux on x64 and arm64, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the details and what to do if a step fails. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
+`.github/scripts/release.sh 0.5.2 --notes "..."`, run from a clean `main`, releases the CLI in one step. It opens a pull request that bumps only the version, with auto-merge on. Once it merges, the Tag release workflow tags it `v0.5.2` and runs the Release workflow on the tag. That workflow builds the CLI with dist for Apple silicon Macs and for Linux on x64 and arm64, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the details and what to do if a step fails. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
 
 ## Conventions
 

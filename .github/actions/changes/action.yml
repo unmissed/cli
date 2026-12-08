@@ -14,7 +14,6 @@ runs:
     steps:
         # A pull request's checkout is a merge commit, so its first parent is main.
         # A push to main always runs the code checks, and builds the release targets only when a release file changed.
-        # A manual run, like the one the Publish workflow starts on its version bump, compares with main.
         - id: changes
           name: Find what changed
           shell: bash
@@ -31,9 +30,6 @@ runs:
                   fi
               elif [[ $EVENT == push && ! $BEFORE =~ ^0*$ ]] && git fetch --quiet --depth=1 origin "$BEFORE"; then
                   base=$BEFORE
-              elif [[ $EVENT == workflow_dispatch ]] && git fetch --quiet --depth=1 origin main; then
-                  # Anything main gained since the branch started counts as a change too, so this errs towards running.
-                  base=$(git rev-parse FETCH_HEAD)
               fi
 
               # Files that can't change the build, the tests or the release: the license, Markdown and images

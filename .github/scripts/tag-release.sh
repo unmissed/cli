@@ -4,9 +4,11 @@
 # Each step can run again after a failure, so "Re-run failed jobs" finishes a release:
 #   tag      tags the commit v$VERSION, or does nothing if the tag already points at it. Fails if it points elsewhere.
 #   publish  runs the Release workflow on the tag and waits for it to succeed. If a Release run for the tag at this
-#            commit already exists, it follows the newest one instead of starting another.
+#            commit already exists, it follows the newest one instead of starting another. It doesn't start one for a
+#            version older than a published release.
 #   notes    adds the release notes from the merged pull request above the release's body, unless they're already there.
-# Needs GH_TOKEN, VERSION, GITHUB_SHA, GITHUB_REPOSITORY, GITHUB_SERVER_URL, GITHUB_STEP_SUMMARY and RUNNER_TEMP.
+# Needs GH_TOKEN, VERSION, GITHUB_SHA, GITHUB_REPOSITORY, GITHUB_RUN_ATTEMPT, GITHUB_SERVER_URL, GITHUB_STEP_SUMMARY and
+# RUNNER_TEMP.
 set -euo pipefail
 
 fail() {
@@ -62,13 +64,38 @@ wait_for_run() {
     done
 }
 
+# A Release run overwrites the Homebrew formula without checking its version, so an older release that only starts
+# its Release run after a newer one is out (say, one recovered by a rerun) would put the older CLI back in the tap.
+refuse_if_newer_published() {
+    local tags published
+    # shellcheck source=.github/scripts/semver.sh
+    source "$(dirname "$0")/semver.sh"
+    tags=$(gh api "repos/$repo/releases?per_page=100" --jq '.[] | select(.draft or .prerelease | not) | .tag_name')
+    for published in $tags; do
+        [[ ${published#v} =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || continue
+        if (($(compare_versions "${published#v}" "$VERSION") > 0)); then
+            fail "$published is already published and is newer than $tag. Starting $tag's Release run now would put the older CLI back in the Homebrew tap, so it isn't released. Release a new version instead."
+        fi
+    done
+}
+
 publish() {
-    local found run
+    local found run attempt
     found=$(latest_release_run)
+    # On a rerun, an earlier attempt may have started a Release run that the list doesn't show yet.
+    if [[ -z $found ]] && ((${GITHUB_RUN_ATTEMPT:-1} > 1)); then
+        for attempt in 1 2 3; do
+            echo "No Release run for $tag yet. Looking again in 20 seconds ($attempt of 3), in case an earlier attempt started one."
+            sleep 20
+            found=$(latest_release_run)
+            [[ -z $found ]] || break
+        done
+    fi
     if [[ -n $found ]]; then
         run=${found%% *}
         echo "Following the Release run for $tag that already exists ($found), instead of starting another."
     else
+        refuse_if_newer_published
         # A tag pushed with this workflow's token doesn't start the Release workflow, so this runs it on the tag.
         # Its build jobs check that the tag points at a commit on main before they build anything.
         run=$(gh api --method POST "repos/$repo/actions/workflows/release.yml/dispatches" \

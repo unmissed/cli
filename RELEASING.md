@@ -53,14 +53,14 @@ gh run rerun <tag release run id> --failed -R unmissed/cli
 That's safe after a failure at any step, and it picks up where the run stopped:
 
 - It tags the commit `v0.5.2`, or skips that if the tag already points at it. If the tag points at another commit, it fails.
-- It starts a Release run on the tag only if there's none for that tag and commit yet. Otherwise it follows the newest one, so it never starts a second Release run while one is still going or after one succeeded.
+- It starts a Release run on the tag only if there's none for that tag and commit yet. Otherwise it follows the newest one, so it never starts a second Release run while one is still going or after one succeeded. It won't start one for a version older than a release that's already published, because that would put the older CLI back in the Homebrew tap. Release a new version instead.
 - It adds the notes once the Release run succeeds, unless the release already starts with them.
 
 Rerun only the failed jobs, with `--failed` or "Re-run failed jobs" on GitHub. Rerunning all jobs checks the commit again, finds it already tagged, and does nothing.
 
 A rerun uses the workflow as it was at the release's commit, so this applies to releases whose commit includes it (0.5.3 onwards).
 
-**The Release run failed**: Tag release fails too, and its summary links the Release run. First look for a draft. A run stopped while it uploaded the files can leave a draft release, and a new run can't publish over it. If `gh release list -R unmissed/cli` shows a draft for v0.5.2, delete the draft (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then start a new run on the tag as below. With no draft, rerun the Release run's failed jobs with `gh run rerun <release run id> --failed -R unmissed/cli`. If no Release run started at all, start one on the tag:
+**The Release run failed**: Tag release fails too, and its summary links the Release run. First look for a draft. A run stopped while it uploaded the files can leave a draft release, and a new run can't publish over it. If `gh release list -R unmissed/cli` shows a draft for v0.5.2, delete the draft (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then start a new run on the tag as below. With no draft, rerun the Release run's failed jobs with `gh run rerun <release run id> --failed -R unmissed/cli`. If that rerun fails again in the same job, or no Release run started at all, start a new one on the tag. First check with `gh release list -R unmissed/cli` that no newer version is published: a Release run for an older version puts it back in the Homebrew tap.
 
 ```sh
 gh workflow run release.yml -R unmissed/cli --ref v0.5.2 -f tag=v0.5.2

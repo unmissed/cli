@@ -402,9 +402,22 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
     };
     args.filters.check()?;
     check_before(args.before.as_deref())?;
+    // Pinned to the webhooks there are now, so ones arriving while the person decides aren't
+    // sent too. The pin also gives the time on the server's clock.
+    let spans = [&args.filters.since, &args.filters.until]
+        .into_iter()
+        .flatten()
+        .any(|at| span_seconds(at).is_some());
+    let (newest, server_now) = if args.before.is_none() || spans {
+        pin(api)?
+    } else {
+        (NO_WEBHOOK.to_owned(), None)
+    };
+    let pinned = args.before.clone().unwrap_or(newest);
     // The server measures a span like 1h from each request, so the count, every batch and the
-    // command that resends the rest would each see a different window. Measure it once.
-    let started = Timestamp::now();
+    // command that resends the rest would each see a different window. Measure it once, from the
+    // server's clock.
+    let started = server_now.unwrap_or_else(Timestamp::now);
     let filters = Filters {
         source: args.filters.source.clone(),
         destination: args.filters.destination.clone(),
@@ -420,12 +433,6 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
             .query("dry_run", Some(dry_run))
     };
 
-    // Pinned to the webhooks there are now, so ones arriving while the person decides aren't
-    // sent too.
-    let pinned = match args.before.clone() {
-        Some(before) => before,
-        None => pin(api)?,
-    };
     let preview = send_waiting(api, &call(&pinned, true), out)?;
     let matched = preview["matched"].as_u64().unwrap_or(0);
     if args.dry_run || matched == 0 {
@@ -542,19 +549,25 @@ fn resume_command(
 /// A span like 30m, 1h or 7d as the time it was that long before `now`. Anything else, like a
 /// time already, stays as it is.
 fn absolute(at: &str, now: Timestamp) -> String {
+    span_seconds(at)
+        .and_then(|seconds| Timestamp::from_second(now.as_second() - seconds).ok())
+        .map_or_else(|| at.trim().to_owned(), |then| then.to_string())
+}
+
+/// How long a span like 30m, 1h or 7d is, in seconds. Only spans the server takes count, so one
+/// it would turn away, like 0h, still gets turned away rather than becoming a time it takes.
+fn span_seconds(at: &str) -> Option<i64> {
+    const MOST_DAYS: i64 = 3650;
     let at = at.trim();
-    let unit = match at.chars().last() {
-        Some('s') => 1,
-        Some('m') => 60,
-        Some('h') => 60 * 60,
-        Some('d') => 24 * 60 * 60,
-        _ => return at.to_owned(),
+    let (seconds, most) = match at.chars().last()? {
+        'm' => (60, MOST_DAYS * 24 * 60),
+        'h' => (60 * 60, MOST_DAYS * 24),
+        'd' => (24 * 60 * 60, MOST_DAYS),
+        _ => return None,
     };
-    at[..at.len() - 1]
-        .parse::<u32>()
-        .ok()
-        .and_then(|n| Timestamp::from_second(now.as_second() - i64::from(n) * unit).ok())
-        .map_or_else(|| at.to_owned(), |then| then.to_string())
+    let digits = &at[..at.len() - 1];
+    let n: i64 = digits.parse().ok()?;
+    (digits.bytes().all(|b| b.is_ascii_digit()) && (1..=most).contains(&n)).then_some(n * seconds)
 }
 
 /// Quotes a value for the shell, when it needs it.
@@ -570,22 +583,24 @@ fn shell_quote(value: &str) -> String {
     }
 }
 
-/// The ID just past the newest webhook, so everything before it is every webhook there is now.
-fn pin(api: &Api) -> Result<String, String> {
+/// The ID just past the newest webhook, so everything before it is every webhook there is now,
+/// and the time on the server's clock, when it said.
+fn pin(api: &Api) -> Result<(String, Option<Timestamp>), String> {
     let unexpected = || {
         format!(
             "{} didn't answer like an Unmissed server. Check the address.",
             api.server
         )
     };
-    let page = api.send(&Call::get("/api/v1/webhooks").query("limit", Some(1)))?;
+    let (page, now) = api.send_dated(&Call::get("/api/v1/webhooks").query("limit", Some(1)))?;
     let webhooks = page["webhooks"].as_array().ok_or_else(unexpected)?;
 
-    match webhooks.first() {
-        Some(webhook) => webhook["id"].as_str().and_then(ids::next).ok_or_else(unexpected),
+    let newest = match webhooks.first() {
+        Some(webhook) => webhook["id"].as_str().and_then(ids::next).ok_or_else(unexpected)?,
         // With no webhooks yet, nothing is older than the lowest ID there can be.
-        None => Ok(NO_WEBHOOK.to_owned()),
-    }
+        None => NO_WEBHOOK.to_owned(),
+    };
+    Ok((newest, now))
 }
 
 /// Sends the call, waiting out the resend rate limit rather than stopping partway through.
@@ -1052,10 +1067,12 @@ mod tests {
         let batches = Arc::new(Mutex::new(0u64));
         let server = TestServer::start(move |request| {
             if request.path == "/api/v1/webhooks" {
+                // A week behind the real time, so a span measured on the CLI's clock shows.
                 return Reply::json(
                     200,
                     json!({"webhooks": [{"id": webhook_id(4999)}], "next_before": null}),
-                );
+                )
+                .header("date", "Tue, 01 Dec 2026 12:00:00 GMT");
             }
             let before = &request.query["before"];
             let older: Vec<String> = (2796..5000).rev().map(webhook_id).filter(|id| id < before).collect();
@@ -1106,16 +1123,14 @@ mod tests {
                 .ends_with("had a problem (500). Try again in a moment.")
         );
 
-        // --since 1h was measured once, so the count, every batch and the command use one time.
+        // --since 1h was measured once, on the server's clock, so the count, every batch and the
+        // command use one time.
         let sinces: Vec<String> = server
             .requests_to("/api/v1/resends")
             .iter()
             .map(|request| request.query["since"].clone())
             .collect();
-        assert!(
-            sinces.iter().all(|since| since == &sinces[0] && since.ends_with('Z')),
-            "{sinces:?}"
-        );
+        assert!(sinces.iter().all(|since| since == "2026-12-01T11:00:00Z"), "{sinces:?}");
         let command = summary["continue"].as_str().unwrap();
         assert_eq!(
             command,
@@ -1141,6 +1156,18 @@ mod tests {
         once.dedup();
         assert_eq!(once.len(), resent.len(), "some went twice");
         assert_eq!(resent.len(), 2204);
+        // The printed command has --before and a time, so it needs no pin of its own.
+        assert_eq!(server.requests_to("/api/v1/webhooks").len(), 1);
+        // This server picks by `before` alone, so check the other filters reached it each time.
+        let requests = server.requests_to("/api/v1/resends");
+        // A count and two batches each time.
+        assert_eq!(requests.len(), 6);
+        assert!(requests.iter().all(|request| {
+            request.query["q"] == "-error"
+                && request.query["source"] == "Stripe"
+                && request.query["status"] == "failed"
+                && request.query["since"] == sinces[0]
+        }));
     }
 
     #[test]
@@ -1171,6 +1198,11 @@ mod tests {
         assert_eq!(absolute("2026-12-05T09:00:00Z", now), "2026-12-05T09:00:00Z");
         assert_eq!(absolute("yesterday", now), "yesterday");
         assert_eq!(absolute("1h ", now), "2026-12-08T11:00:00Z");
+        assert_eq!(absolute("3650d", now), "2016-12-10T12:00:00Z");
+        // Spans the server turns away stay as they are, so it still does.
+        for rejected in ["0h", "3651d", "90s", "+1h", "-1h", "h"] {
+            assert_eq!(absolute(rejected, now), rejected);
+        }
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
     }
 

@@ -32,11 +32,17 @@ The release notes are dist's default: how to install. To add notes, edit the rel
 
 ## If Publish fails
 
-Open the failed run and find the step that failed.
+Go by what GitHub shows, not only by the step that failed: a run that was cancelled or lost its runner can stop after GitHub has already merged, tagged or started the release. Check, in this order:
 
-**Before "Merge the pull request" finished** (checking the version, opening the pull request, CI, or `main` moving while it ran): nothing is left behind. Publish closes its pull request and deletes the `release/v0.5.2` branch. Fix what failed and run Publish again with the same version. If the clean-up step failed too, close the "Release 0.5.2" pull request and delete its branch first.
+```sh
+gh pr view release/v0.5.2 -R unmissed/cli --json state,mergeCommit
+git ls-remote origin refs/tags/v0.5.2
+gh run list -R unmissed/cli --workflow release.yml --limit 5
+```
 
-**"Tag the merged commit" failed**: `main` already says 0.5.2, so don't run Publish again. Tag the commit the pull request merged as, then start the release:
+**The pull request isn't merged**: nothing was released. Publish closes its pull request and deletes the `release/v0.5.2` branch when it fails. If it didn't, close the "Release 0.5.2" pull request and delete its branch. Fix what failed and run Publish again with the same version.
+
+**The pull request is merged but there's no `v0.5.2` tag**: `main` already says 0.5.2, so don't run Publish again. If the run says another change reached `main` just before the merge, the merged commit isn't the one CI checked. Wait for CI on `main` to pass for that commit before tagging it. Then tag the commit the pull request merged as, and start the release:
 
 ```sh
 git fetch origin
@@ -47,9 +53,11 @@ gh workflow run release.yml -R unmissed/cli --ref v0.5.2 -f tag=v0.5.2
 
 Pushing a tag doesn't start the release by itself.
 
-**"Build and publish the release" failed**: the version is merged and tagged. The step's output links the Release run. Rerun its failed jobs with `gh run rerun <run id> --failed -R unmissed/cli`. If the Release workflow never started, start it as above, with `gh workflow run release.yml`. If the release was published but its files are incomplete, delete the release (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then rerun.
+**The tag exists but the release isn't published**: the version is merged and tagged. The step's output links the Release run. Rerun its failed jobs with `gh run rerun <run id> --failed -R unmissed/cli`. If the Release workflow never started, start it as above, with `gh workflow run release.yml`. If the release was published but its files are incomplete, delete the release (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then rerun.
 
 **The Homebrew job failed**: the release is still published, so don't re-release. Publish the formula by hand: download `unmissed.rb` from the release (`gh release download v0.5.2 -R unmissed/cli -p unmissed.rb`), copy it to `Formula/unmissed.rb` in a clone of [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap), commit it as `unmissed 0.5.2` and push.
+
+Never rerun the Homebrew job of an older release, or publish its formula by hand, after a newer release is out. The job overwrites the formula without checking its version, so the tap would go back to the older CLI. Check `Formula/unmissed.rb` in the tap first.
 
 ## What Publish can do
 

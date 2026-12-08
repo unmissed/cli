@@ -42,6 +42,7 @@ jobs:
             contents: read
         outputs:
             version: ${{ steps.version.outputs.version }}
+            base: ${{ steps.version.outputs.base }}
         steps:
             - name: Release only from main
               if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
@@ -51,8 +52,11 @@ jobs:
                   echo "::error::Publish releases main, but this run is on $REF. Run it again on main: gh workflow run publish.yml -R $GITHUB_REPOSITORY -f version=..."
                   exit 1
 
+            # A run waits while another release finishes, so it releases main as it is when this job starts,
+            # not as it was when the run was started.
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
+                  ref: ${{ github.event_name == 'workflow_dispatch' && 'main' || '' }}
                   persist-credentials: false
 
             - uses: ./.github/actions/setup-rust
@@ -71,7 +75,14 @@ jobs:
                       IFS=. read -r major minor patch <<<"${current%%-*}"
                       version=$major.$minor.$((patch + 1))
                   fi
+                  # bump-version.sh checks the version fully. This only keeps a line break or other
+                  # characters out of the step's outputs, where they could add outputs of their own.
+                  if [[ ! $version =~ ^[0-9A-Za-z.-]+$ ]]; then
+                      echo "::error::Give the version as MAJOR.MINOR.PATCH, like 0.5.2, on one line."
+                      exit 1
+                  fi
                   echo "version=$version" >> "$GITHUB_OUTPUT"
+                  echo "base=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
             - name: Check the version and bump it
               env:
@@ -128,9 +139,11 @@ jobs:
         env:
             GH_TOKEN: ${{ github.token }}
             VERSION: ${{ needs.prepare.outputs.version }}
-            BASE: ${{ github.sha }}
+            BASE: ${{ needs.prepare.outputs.base }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  ref: ${{ needs.prepare.outputs.base }}
 
             - uses: ./.github/actions/setup-rust
 
@@ -170,7 +183,7 @@ jobs:
                   NUMBER: ${{ steps.pr.outputs.number }}
                   BUMP: ${{ steps.bump.outputs.sha }}
               run: |
-                  # The release must be what CI just checked, so stop if main moved since this run started.
+                  # The release must be what CI just checked, so stop if main moved since the version was checked.
                   main=$(git ls-remote origin refs/heads/main | cut -f1)
                   if [[ $main != "$BASE" ]]; then
                       echo "::error::main moved from $BASE to $main while the release was being prepared, so nothing was merged. Run Publish again."
@@ -185,15 +198,14 @@ jobs:
             - name: Tag the merged commit
               env:
                   MERGED: ${{ steps.merge.outputs.sha }}
+                  BUMP: ${{ steps.bump.outputs.sha }}
               run: |
                   git fetch --quiet origin "$MERGED"
-                  merged_version=$(git show "$MERGED:Cargo.toml" | sed -n '/^\[package\]/,/^\[/ s/^version *= *"\([^"]*\)".*$/\1/p')
-                  if [[ $merged_version != "$VERSION" ]]; then
-                      echo "::error::The merged commit $MERGED has version $merged_version, not $VERSION, so it wasn't tagged."
+                  # Another pull request can land between the check above and the merge. Then the merged commit
+                  # isn't what CI checked, so it isn't released until someone checks it. RELEASING.md says how.
+                  if ! git diff --quiet "$BUMP" "$MERGED"; then
+                      echo "::error::Another change reached main just before the merge, so $MERGED isn't the commit CI checked and wasn't tagged. See \"If Publish fails\" in RELEASING.md."
                       exit 1
-                  fi
-                  if [[ $(git rev-parse "$MERGED^") != "$BASE" ]]; then
-                      echo "::warning::Another change reached main just before the merge, so v$VERSION includes it."
                   fi
                   git push origin "$MERGED:refs/tags/v$VERSION"
 

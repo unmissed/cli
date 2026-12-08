@@ -1,4 +1,11 @@
 # Steps dist runs in each build job before `dist build`.
+# Releases only a tag on main: a run started by hand on a branch, with a made-up tag or as a dry run fails here,
+# before anything is built, and a failed build job keeps the release from being published.
+- name: Check the release is a tag on main
+  shell: bash
+  env:
+    TAG: ${{ needs.plan.outputs.tag }}
+  run: bash .github/scripts/release-guard.sh
 # Runner images can ship a Rust older than the CLI's rust-version.
 - name: Install the latest stable Rust
   run: rustup update stable --no-self-update && rustup default stable

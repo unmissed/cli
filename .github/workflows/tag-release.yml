@@ -1,0 +1,88 @@
+# When a "Release 0.5.2" pull request from .github/scripts/release.sh lands on main, tags the merged commit v0.5.2,
+# runs the Release workflow on that tag, which builds every target once and publishes, then adds the pull
+# request's release notes, if it has any. Any other push to main does nothing. See RELEASING.md.
+name: Tag release
+
+on:
+    push:
+        branches: [main]
+        # A release changes Cargo.toml, so other pushes don't start this at all.
+        paths: [Cargo.toml]
+
+permissions: {}
+
+jobs:
+    # Takes no lock, so a push that isn't a release never waits for, or replaces, a release waiting its turn.
+    check:
+        name: Check whether this is a release
+        runs-on: blacksmith-2vcpu-ubuntu-2604
+        permissions:
+            contents: read
+        outputs:
+            version: ${{ steps.check.outputs.version }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  fetch-depth: 2
+                  persist-credentials: false
+
+            - id: check
+              run: bash .github/scripts/release-commit.sh "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+    release:
+        name: Tag and release
+        needs: check
+        if: needs.check.outputs.version != ''
+        # One release at a time, so an older release can't overwrite a newer formula.
+        # Releases waiting their turn queue in order, rather than the newest replacing the one before it.
+        concurrency:
+            group: tag-release
+            cancel-in-progress: false
+            queue: max
+        runs-on: blacksmith-2vcpu-ubuntu-2604
+        permissions:
+            # Push the tag, and add the release notes.
+            contents: write
+            # Run the Release workflow on the tag and follow it.
+            actions: write
+            # Read the release notes from the merged pull request.
+            pull-requests: read
+        env:
+            GH_TOKEN: ${{ github.token }}
+            VERSION: ${{ needs.check.outputs.version }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - name: Tag the release
+              run: |
+                  git push origin "$GITHUB_SHA:refs/tags/v$VERSION"
+                  echo "Tagged $GITHUB_SHA as v$VERSION." >> "$GITHUB_STEP_SUMMARY"
+
+            # A tag pushed with this workflow's token doesn't start the Release workflow, so this runs it on the tag.
+            # Its build jobs check that the tag points at a commit on main before they build anything.
+            - name: Build and publish the release
+              run: |
+                  run=$(gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/dispatches" \
+                      -f ref="v$VERSION" -f "inputs[tag]=v$VERSION" -F return_run_details=true --jq .workflow_run_id)
+                  [[ $run =~ ^[0-9]+$ ]]
+                  echo "Release run: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" | tee -a "$GITHUB_STEP_SUMMARY"
+                  gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 > /dev/null
+                  echo "Published $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+            # release.sh --notes puts a person's notes in the pull request. They go above dist's install instructions.
+            - name: Add the release notes
+              run: |
+                  body=$(gh api "repos/$GITHUB_REPOSITORY/commits/$GITHUB_SHA/pulls" --jq '.[0].body // ""')
+                  # A description edited on github.com has Windows line endings.
+                  body=${body//$'\r'/}
+                  notes=$(awk '/^<!-- release-notes -->$/ { inside = 1; next } /^<!-- \/release-notes -->$/ { inside = 0 } inside' <<<"$body")
+                  if [[ -z ${notes//[[:space:]]/} ]]; then
+                      echo "The pull request has no release notes, so the release keeps dist's."
+                      exit 0
+                  fi
+                  {
+                      printf '%s\n\n' "$notes"
+                      gh release view "v$VERSION" --repo "$GITHUB_REPOSITORY" --json body --jq .body
+                  } > "$RUNNER_TEMP/notes.md"
+                  gh release edit "v$VERSION" --repo "$GITHUB_REPOSITORY" --notes-file "$RUNNER_TEMP/notes.md"
+                  echo "Added the release notes from the pull request." >> "$GITHUB_STEP_SUMMARY"

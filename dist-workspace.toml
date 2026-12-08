@@ -12,8 +12,12 @@ formula = "unmissed"
 publish-jobs = ["homebrew"]
 # The shell installer puts the binary here, not in ~/.cargo/bin.
 install-path = "~/.local/bin"
-# CI runs `dist plan` on pull requests, so the release workflow only runs for tags.
+# CI runs `dist plan` on pull requests, so the release workflow doesn't run for them.
 pr-run-mode = "skip"
+# The Tag release workflow starts the release once it has tagged a merged version bump,
+# because a tag pushed with a workflow's own token doesn't start other workflows.
+# build-setup.yml stops any run that isn't a tag on main before it builds.
+dispatch-releases = true
 # Build jobs get a read-only token and sign what they build.
 github-attestations = true
 # Runner images can lag behind the CLI's rust-version, so build jobs update Rust first.

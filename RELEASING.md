@@ -44,24 +44,40 @@ gh run list -R unmissed/cli --workflow release.yml --limit 3
 
 **The script stopped after pushing the branch**: if opening the pull request or turning on auto-merge failed, the script deletes the branch or closes the pull request itself, and says if it couldn't. Then close the pull request as above, or, if there's no pull request, delete the branch with `git push origin --delete release/v0.5.2`, and run it again.
 
-**The pull request merged but there's no `v0.5.2` tag**: `main` already says 0.5.2, so don't run the script again. Rerun the failed Tag release run with `gh run rerun <run id> --failed -R unmissed/cli`. It tags and releases a merged version bump whose tag doesn't exist yet.
+**The pull request merged and Tag release failed**: `main` already says 0.5.2, so don't run the script again. Rerun the Tag release run's failed jobs:
 
-**The tag exists but the release isn't published**: first look for a draft. A run stopped while it uploaded the files can leave a draft release, and a new run can't publish over it. If `gh release list -R unmissed/cli` shows a draft for v0.5.2, delete the draft (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then start a new run on the tag as below. With no draft, open the Release run that Tag release linked, and rerun its failed jobs with `gh run rerun <run id> --failed -R unmissed/cli`. If no Release run started, start one on the tag:
+```sh
+gh run rerun <tag release run id> --failed -R unmissed/cli
+```
+
+That's safe after a failure at any step, and it picks up where the run stopped:
+
+- It tags the commit `v0.5.2`, or skips that if the tag already points at it. If the tag points at another commit, it fails.
+- It starts a Release run on the tag only if there's none for that tag and commit yet. Otherwise it follows the newest one, so it never starts a second Release run while one is still going or after one succeeded.
+- It adds the notes once the Release run succeeds, unless the release already starts with them.
+
+Rerun only the failed jobs, with `--failed` or "Re-run failed jobs" on GitHub. Rerunning all jobs checks the commit again, finds it already tagged, and does nothing.
+
+A rerun uses the workflow as it was at the release's commit, so this applies to releases whose commit includes it (0.5.3 onwards).
+
+**The Release run failed**: Tag release fails too, and its summary links the Release run. First look for a draft. A run stopped while it uploaded the files can leave a draft release, and a new run can't publish over it. If `gh release list -R unmissed/cli` shows a draft for v0.5.2, delete the draft (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then start a new run on the tag as below. With no draft, rerun the Release run's failed jobs with `gh run rerun <release run id> --failed -R unmissed/cli`. If no Release run started at all, start one on the tag:
 
 ```sh
 gh workflow run release.yml -R unmissed/cli --ref v0.5.2 -f tag=v0.5.2
 ```
 
-If the release was published but its files are incomplete, delete the release (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then rerun. To add the notes afterwards, edit the release on GitHub.
+If the release was published but its files are incomplete, delete the release (not the tag) with `gh release delete v0.5.2 -R unmissed/cli`, then start a new run on the tag as above.
 
-**The Homebrew job failed**: the release is still published, so don't re-release. Publish the formula by hand: download `unmissed.rb` from the release (`gh release download v0.5.2 -R unmissed/cli -p unmissed.rb`), copy it to `Formula/unmissed.rb` in a clone of [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap), commit it as `unmissed 0.5.2` and push.
+Once the Release run succeeds, rerun Tag release's failed jobs as above. It follows the newest Release run for the tag, the one that just succeeded, and adds the notes.
+
+**The Homebrew job failed**: the release is still published, so don't re-release. Publish the formula by hand: download `unmissed.rb` from the release (`gh release download v0.5.2 -R unmissed/cli -p unmissed.rb`), copy it to `Formula/unmissed.rb` in a clone of [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap), commit it as `unmissed 0.5.2` and push. Tag release failed with the Release run, and a rerun would fail the same way, so add the notes by hand: edit the release on GitHub and put them above the install instructions.
 
 Never rerun the Homebrew job of an older release, or publish its formula by hand, after a newer release is out. The job overwrites the formula without checking its version, so the tap would go back to the older CLI. Check `Formula/unmissed.rb` in the tap first.
 
 ## What runs where
 
 - `release.sh` runs with your own `gh` sign-in. It pushes only its `release/v<version>` branch, and opens and auto-merges only its pull request. `main` keeps its protection: the bump merges through a pull request and "All checks" like any other change.
-- Tag release (`.github/workflows/tag-release.yml`) runs on pushes to `main` that change `Cargo.toml`. It does nothing unless the pushed commit changes only the package's version, to a newer one whose tag doesn't exist yet. Its token can push tags, run the Release workflow and edit releases (`contents: write`, `actions: write`). It can read pull requests to get the notes, but can't open or change them.
+- Tag release (`.github/workflows/tag-release.yml`) runs on pushes to `main` that change `Cargo.toml`. It does nothing unless the pushed commit changes only the package's version, to a newer one whose tag doesn't exist yet. Its token can push tags, run the Release workflow and edit releases (`contents: write`, `actions: write`). It can read pull requests to get the notes, but can't open or change them. Its steps live in `.github/scripts/tag-release.sh`, and each one checks what's already done, so a rerun of its failed jobs neither tags twice, starts a second Release run, nor adds the notes twice.
 - The Release workflow (`.github/workflows/release.yml`) runs when it's started with a tag. A tag pushed with a workflow's own token doesn't start workflows, which is why Tag release starts it. Its build jobs first run `.github/scripts/release-guard.sh`. That fails, before anything is built, unless the run started on the tag itself, the tag points at the commit being built, and that commit is on `main`. A failed build job keeps the release from being published. So a run started by hand on a branch, with a made-up tag or as a dry run builds and publishes nothing.
 - The Homebrew job in the Release workflow pushes to the tap with the `HOMEBREW_TAP_TOKEN` secret, a fine-grained token with Contents read and write on `unmissed/homebrew-tap` only. Nothing else uses it.
 
@@ -75,4 +91,4 @@ dist generate
 
 Pull requests run `dist plan`, which fails if the workflow no longer matches the settings.
 
-`.github/build-setup.yml` holds the steps dist adds to each build job: the release guard, then the Rust update. CI's release build repeats the Rust step but not the guard. The scripts in `.github/scripts/` check and bump the version (`bump-version.sh`), tell a version-only change from any other (`version-only.sh`, which CI uses too), spot a release commit on `main` (`release-commit.sh`), and compare versions (`semver.sh`).
+`.github/build-setup.yml` holds the steps dist adds to each build job: the release guard, then the Rust update. CI's release build repeats the Rust step but not the guard. The scripts in `.github/scripts/` check and bump the version (`bump-version.sh`), tell a version-only change from any other (`version-only.sh`, which CI uses too), spot a release commit on `main` (`release-commit.sh`), run Tag release's steps (`tag-release.sh`), and compare versions (`semver.sh`).

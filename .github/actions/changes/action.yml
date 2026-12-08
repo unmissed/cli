@@ -6,7 +6,7 @@ outputs:
         description: false only for a pull request that changes nothing but docs paths, so the code checks can skip.
         value: ${{ steps.changes.outputs.code }}
     release:
-        description: false only when the changed files are known and none of them is a release file.
+        description: false only when the changed files are known and none of them is a release file, or the only release change is the package's version.
         value: ${{ steps.changes.outputs.release }}
 
 runs:
@@ -14,6 +14,7 @@ runs:
     steps:
         # A pull request's checkout is a merge commit, so its first parent is main.
         # A push to main always runs the code checks, and builds the release targets only when a release file changed.
+        # A manual run, like the one the Publish workflow starts on its version bump, compares with main.
         - id: changes
           name: Find what changed
           shell: bash
@@ -30,6 +31,9 @@ runs:
                   fi
               elif [[ $EVENT == push && ! $BEFORE =~ ^0*$ ]] && git fetch --quiet --depth=1 origin "$BEFORE"; then
                   base=$BEFORE
+              elif [[ $EVENT == workflow_dispatch ]] && git fetch --quiet --depth=1 origin main; then
+                  # Anything main gained since the branch started counts as a change too, so this errs towards running.
+                  base=$(git rev-parse FETCH_HEAD)
               fi
 
               # Files that can't change the build, the tests or the release: the license, Markdown and images
@@ -49,8 +53,13 @@ runs:
                           code=false
                       fi
                   fi
-                  if grep -E "$release_files" <<<"$files" > /dev/null; then
-                      :
+                  if release_changes=$(grep -E "$release_files" <<<"$files"); then
+                      # A version bump builds the same code, and the release builds it anyway, so it skips the release build.
+                      if [[ $(sort <<<"$release_changes" | tr '\n' ' ') =~ ^(Cargo\.lock\ )?(Cargo\.toml\ )?$ ]] &&
+                          bash .github/scripts/version-only.sh "$base" HEAD; then
+                          echo "Only the version in Cargo.toml and Cargo.lock changed, so the release build skips."
+                          release=false
+                      fi
                   elif (($? == 1)); then
                       release=false
                   fi

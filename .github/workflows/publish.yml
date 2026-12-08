@@ -1,0 +1,218 @@
+# Releases the CLI in one step: `gh workflow run publish.yml -R unmissed/cli -f version=0.5.2`.
+# It checks the version, opens a pull request that changes only the version, runs CI on it and squash-merges it,
+# tags the merged commit and starts the Release workflow, which builds every target once and publishes.
+# It never pushes to main itself: the bump goes through a pull request, "All checks" and a squash merge like any change.
+# See RELEASING.md.
+name: Publish
+
+on:
+    workflow_dispatch:
+        inputs:
+            version:
+                description: The version to release, without the v, like 0.5.2
+                required: true
+                type: string
+            dry-run:
+                description: Only check the version and plan the release. Pushes and publishes nothing.
+                required: false
+                default: false
+                type: boolean
+    # A pull request that changes how releases are published runs the checks as a dry run.
+    pull_request:
+        branches: [main]
+        paths:
+            - .github/workflows/publish.yml
+            - .github/scripts/**
+
+# One release at a time, so an older release can't overwrite a newer formula.
+concurrency:
+    group: ${{ github.event_name == 'pull_request' && format('publish-pr-{0}', github.event.pull_request.number) || 'publish' }}
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions: {}
+
+env:
+    CARGO_TERM_COLOR: always
+
+jobs:
+    prepare:
+        name: Check the version
+        runs-on: blacksmith-2vcpu-ubuntu-2604
+        permissions:
+            contents: read
+        outputs:
+            version: ${{ steps.version.outputs.version }}
+        steps:
+            - name: Release only from main
+              if: github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main'
+              env:
+                  REF: ${{ github.ref_name }}
+              run: |
+                  echo "::error::Publish releases main, but this run is on $REF. Run it again on main: gh workflow run publish.yml -R $GITHUB_REPOSITORY -f version=..."
+                  exit 1
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/setup-rust
+
+            # A pull request has no version to release, so it tries the next patch version.
+            - id: version
+              name: Choose the version
+              env:
+                  EVENT: ${{ github.event_name }}
+                  INPUT: ${{ inputs.version }}
+              run: |
+                  if [[ $EVENT == workflow_dispatch ]]; then
+                      version=$INPUT
+                  else
+                      current=$(sed -n '/^\[package\]/,/^\[/ s/^version *= *"\([^"]*\)".*$/\1/p' Cargo.toml)
+                      IFS=. read -r major minor patch <<<"${current%%-*}"
+                      version=$major.$minor.$((patch + 1))
+                  fi
+                  echo "version=$version" >> "$GITHUB_OUTPUT"
+
+            - name: Check the version and bump it
+              env:
+                  VERSION: ${{ steps.version.outputs.version }}
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  bash .github/scripts/bump-version.sh "$VERSION"
+                  if gh release view "v$VERSION" -R "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+                      echo "::error::A release named v$VERSION already exists. Give a higher version."
+                      exit 1
+                  fi
+                  git show --stat HEAD
+
+            - name: Install dist
+              run: |
+                  version=$(sed -n 's/^cargo-dist-version = "\(.*\)"$/\1/p' dist-workspace.toml)
+                  curl --proto '=https' --tlsv1.2 -LsSf "https://github.com/axodotdev/cargo-dist/releases/download/v$version/cargo-dist-installer.sh" | sh
+
+            # Plans the release from the bumped commit, as the Release workflow will, without building or publishing.
+            - name: Plan the release
+              env:
+                  VERSION: ${{ steps.version.outputs.version }}
+                  GH_TOKEN: ${{ github.token }}
+              run: |
+                  dist plan --tag="v$VERSION" --output-format=json > plan.json
+                  targets=$(yq -p toml -o json -I=0 '.dist.targets | sort' dist-workspace.toml)
+                  planned=$(jq -c '[.artifacts[] | select(.kind == "executable-zip") | .target_triples[]] | sort' plan.json)
+                  if [[ $targets != "$planned" ]]; then
+                      echo "::error::The release would build $planned, but dist-workspace.toml lists $targets."
+                      exit 1
+                  fi
+                  jq -e --arg version "$VERSION" '.announcement_tag == "v\($version)" and ([.releases[].artifacts[]] | (index("unmissed-cli-installer.sh") and index("unmissed.rb")))' plan.json > /dev/null ||
+                      { echo "::error::The release plan is missing the tag, the install script or the Homebrew formula."; exit 1; }
+                  {
+                      echo "### Release plan for v$VERSION"
+                      echo
+                      jq -r '.releases[].artifacts[] | "- \(.)"' plan.json
+                  } >> "$GITHUB_STEP_SUMMARY"
+
+    publish:
+        name: Merge, tag and release
+        needs: prepare
+        if: github.event_name == 'workflow_dispatch' && !inputs.dry-run
+        runs-on: blacksmith-2vcpu-ubuntu-2604
+        permissions:
+            # Push the release branch and the tag, and merge the pull request.
+            contents: write
+            # Open, merge or close the pull request.
+            pull-requests: write
+            # Start CI and the Release workflow, and follow them.
+            actions: write
+        env:
+            GH_TOKEN: ${{ github.token }}
+            VERSION: ${{ needs.prepare.outputs.version }}
+            BASE: ${{ github.sha }}
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - uses: ./.github/actions/setup-rust
+
+            # Checks again right before pushing, in case the tag or branch appeared since.
+            - id: bump
+              name: Bump the version
+              run: |
+                  git config user.name "github-actions[bot]"
+                  git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+                  bash .github/scripts/bump-version.sh "$VERSION"
+                  echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+            - id: branch
+              name: Push the release branch
+              run: git push origin "HEAD:refs/heads/release/v$VERSION"
+
+            - id: pr
+              name: Open the pull request
+              run: |
+                  url=$(gh pr create --repo "$GITHUB_REPOSITORY" --base main --head "release/v$VERSION" --title "Release $VERSION" \
+                      --body "Sets the version to $VERSION. The Publish workflow opened this pull request from $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID and merges it when CI passes, then tags v$VERSION and publishes the release.")
+                  echo "number=${url##*/}" >> "$GITHUB_OUTPUT"
+                  echo "Opened $url" >> "$GITHUB_STEP_SUMMARY"
+
+            # A pull request opened with this workflow's token doesn't start CI, so it starts CI on the branch,
+            # whose "All checks" then counts for the pull request.
+            - name: Run CI on the pull request
+              run: |
+                  run=$(gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/ci.yml/dispatches" \
+                      -f ref="release/v$VERSION" -F return_run_details=true --jq .workflow_run_id)
+                  echo "CI: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+                  gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 15 > /dev/null
+
+            - id: merge
+              name: Merge the pull request
+              env:
+                  NUMBER: ${{ steps.pr.outputs.number }}
+                  BUMP: ${{ steps.bump.outputs.sha }}
+              run: |
+                  # The release must be what CI just checked, so stop if main moved since this run started.
+                  main=$(git ls-remote origin refs/heads/main | cut -f1)
+                  if [[ $main != "$BASE" ]]; then
+                      echo "::error::main moved from $BASE to $main while the release was being prepared, so nothing was merged. Run Publish again."
+                      exit 1
+                  fi
+                  gh pr merge "$NUMBER" --repo "$GITHUB_REPOSITORY" --squash --match-head-commit "$BUMP"
+                  merged=$(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json mergeCommit --jq .mergeCommit.oid)
+                  [[ -n $merged ]]
+                  echo "sha=$merged" >> "$GITHUB_OUTPUT"
+                  git push origin --delete "release/v$VERSION" || echo "::warning::Couldn't delete the branch release/v$VERSION. Delete it by hand."
+
+            - name: Tag the merged commit
+              env:
+                  MERGED: ${{ steps.merge.outputs.sha }}
+              run: |
+                  git fetch --quiet origin "$MERGED"
+                  merged_version=$(git show "$MERGED:Cargo.toml" | sed -n '/^\[package\]/,/^\[/ s/^version *= *"\([^"]*\)".*$/\1/p')
+                  if [[ $merged_version != "$VERSION" ]]; then
+                      echo "::error::The merged commit $MERGED has version $merged_version, not $VERSION, so it wasn't tagged."
+                      exit 1
+                  fi
+                  if [[ $(git rev-parse "$MERGED^") != "$BASE" ]]; then
+                      echo "::warning::Another change reached main just before the merge, so v$VERSION includes it."
+                  fi
+                  git push origin "$MERGED:refs/tags/v$VERSION"
+
+            # A tag pushed with this workflow's token doesn't start workflows, so it starts the Release workflow on the tag.
+            - name: Build and publish the release
+              run: |
+                  run=$(gh api --method POST "repos/$GITHUB_REPOSITORY/actions/workflows/release.yml/dispatches" \
+                      -f ref="v$VERSION" -f "inputs[tag]=v$VERSION" -F return_run_details=true --jq .workflow_run_id)
+                  echo "Release: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run" >> "$GITHUB_STEP_SUMMARY"
+                  gh run watch "$run" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30 > /dev/null
+                  echo "Published $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/v$VERSION" >> "$GITHUB_STEP_SUMMARY"
+
+            # Before the merge, a failure leaves nothing behind, so Publish can run again with the same version.
+            - name: Clean up after a failure before the merge
+              if: failure() && steps.branch.outcome == 'success' && steps.merge.outputs.sha == ''
+              env:
+                  NUMBER: ${{ steps.pr.outputs.number }}
+              run: |
+                  if [[ -n $NUMBER ]] && [[ $(gh pr view "$NUMBER" --repo "$GITHUB_REPOSITORY" --json state --jq .state) == OPEN ]]; then
+                      gh pr close "$NUMBER" --repo "$GITHUB_REPOSITORY" --comment "Publish failed before merging, so this release stopped: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+                  fi
+                  git push origin --delete "release/v$VERSION"

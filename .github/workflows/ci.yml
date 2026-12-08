@@ -5,6 +5,8 @@ on:
         branches: [main]
     push:
         branches: [main]
+    # The Publish workflow starts CI on its version bump, because a pull request opened with a workflow's token doesn't.
+    workflow_dispatch:
 
 concurrency:
     group: ci-${{ github.event.pull_request.number || github.ref }}

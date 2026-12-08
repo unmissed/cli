@@ -14,7 +14,7 @@ The `unmissed` command-line tool for an [Unmissed](https://github.com/unmissed/u
 - `src/output.rs`: text and `--json` output.
 - `src/test_server.rs`: a small HTTP and TLS server the tests run the CLI against.
 - `tests/`: tests that run the built binary.
-- `dist-workspace.toml`, `.github/build-setup.yml` and `.github/workflows/release.yml`: the release setup. See [RELEASING.md](RELEASING.md).
+- `dist-workspace.toml`, `.github/build-setup.yml` and `.github/workflows/release.yml`: the release setup. `.github/workflows/publish.yml` and `.github/scripts/` cut a release in one step. See [RELEASING.md](RELEASING.md).
 
 ## Checks
 
@@ -28,11 +28,11 @@ cargo test
 
 `cargo fmt` fixes the formatting. On macOS, if the build can't find the system SDK, run `export SDKROOT=$(xcrun --show-sdk-path)` first.
 
-CI also runs `dist plan`, and builds every release target when a pull request changes `Cargo.toml`, `Cargo.lock`, the dist config, the toolchain, a workflow or an action in `.github/actions/`. A pull request that changes only Markdown, images, `LICENSE` or GitHub's issue and pull request templates skips the work in Clippy and the tests: those jobs still start and succeed, but stop after the check. It changes no release file, so the release builds don't start. `.github/actions/changes/action.yml` lists those paths. Jobs use the runner's Rust when it's a stable release at least as new as `rust-version`, and install the latest stable otherwise.
+CI also runs `dist plan`, and builds every release target when a pull request changes `Cargo.toml`, `Cargo.lock`, the dist config, the toolchain, a workflow or an action in `.github/actions/`. It skips them when the only change is the package's version in `Cargo.toml` and `Cargo.lock`, because the release builds that version anyway. A pull request that changes only Markdown, images, `LICENSE` or GitHub's issue and pull request templates skips the work in Clippy and the tests: those jobs still start and succeed, but stop after the check. It changes no release file, so the release builds don't start. `.github/actions/changes/action.yml` lists those paths. Jobs use the runner's Rust when it's a stable release at least as new as `rust-version`, and install the latest stable otherwise.
 
 ## Releases
 
-Pushing a tag like `v0.3.1` builds the CLI for Apple silicon Macs and for Linux on x64 and arm64 with dist, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the steps. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
+`gh workflow run publish.yml -R unmissed/cli -f version=0.5.2` releases the CLI in one step. It merges a pull request that bumps the version, tags it `v0.5.2`, then runs the Release workflow. That workflow builds the CLI with dist for Apple silicon Macs and for Linux on x64 and arm64, publishes a GitHub release with the install script, and updates the formula in [unmissed/homebrew-tap](https://github.com/unmissed/homebrew-tap). [RELEASING.md](RELEASING.md) has the details and what to do if a step fails. Don't edit `.github/workflows/release.yml` by hand: change `dist-workspace.toml` and run `dist generate`.
 
 ## Conventions
 

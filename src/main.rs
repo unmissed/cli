@@ -100,7 +100,8 @@ fn run(cli: Cli) -> Result<(), String> {
             &Store::from_env()?,
             url.or(server),
             no_browser,
-            token.is_some(),
+            // Only the environment's token outlasts this command. One passed with --token doesn't.
+            std::env::var("UNMISSED_TOKEN").is_ok_and(|token| !token.trim().is_empty()),
             &mut out,
         ),
         Command::Logout => logout(&Store::from_env()?, server, token.is_some(), &mut out),

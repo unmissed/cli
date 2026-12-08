@@ -1023,7 +1023,7 @@ mod tests {
             );
         }
         // Asked who's calling once for each, without the token.
-        let asked = older.requests_to("/api/v1/me");
+        let asked = older.requests_to("/api/v1/sources");
         assert_eq!(asked.len(), 3);
         assert!(asked.iter().all(|request| request.bearer().is_none()));
 

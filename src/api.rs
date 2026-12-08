@@ -268,9 +268,10 @@ impl Api {
 
     /// Whether the server is from before prefixed IDs. Since those, a server turns away a CLI that
     /// doesn't say it reads them, before asking who it is, so only an older one wants a sign-in.
-    /// Sent without the token, which this doesn't need.
+    /// Sent without the token, which this doesn't need, to the sources list, which every server
+    /// with this API has.
     fn predates_prefixed_ids(&self) -> bool {
-        let Ok(request) = Request::get(format!("{}/api/v1/me", self.server))
+        let Ok(request) = Request::get(format!("{}/api/v1/sources", self.server))
             .header("accept", "application/json")
             .header("user-agent", concat!("unmissed-cli/", env!("CARGO_PKG_VERSION")))
             .body(())

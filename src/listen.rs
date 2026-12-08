@@ -53,6 +53,9 @@ struct Webhook {
     rejection: Option<String>,
     duplicate_of: Option<String>,
     created_at: String,
+    /// Where to pick up once this webhook is handled. Older servers don't send it, and current
+    /// ones send none while catching up after `after`.
+    cursor: Option<String>,
 }
 
 /// Headers that describe the connection to Unmissed rather than the webhook itself.
@@ -70,6 +73,8 @@ const SKIPPED_HEADERS: [&str; 9] = [
 
 const MAX_RECONNECT_WAIT: Duration = Duration::from_secs(30);
 const REMEMBER_HANDLED: Duration = Duration::from_secs(120);
+/// A cursor grows with the transactions open on the server, and a URL only carries so much.
+const MAX_CURSOR: usize = 4096;
 /// Waits before each retry when the local app can't be reached, like while it restarts on save.
 const LOCAL_RETRY_WAITS: [Duration; 3] = [Duration::from_secs(1), Duration::from_secs(2), Duration::from_secs(4)];
 
@@ -157,13 +162,18 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
     let forward_agent = http::forwarding_agent();
     // Without tz data, or with a bad TZDIR, times fall back to UTC rather than stopping the CLI.
     let zone = TimeZone::try_system().ok();
+    // Picks up exactly where the stream left off, on a server that gives one out.
+    let mut cursor: Option<String> = None;
+    // The highest webhook ID seen, or where the stream started before one arrives. Servers that
+    // ignore `cursor`, like older ones, pick up from here.
     let mut after: Option<String> = None;
-    // A reconnect sends the last few seconds again, in case one committed while disconnected.
+    // Resuming with `after` sends the last minute again, in case one committed while disconnected.
     let mut handled: Vec<(String, Instant)> = Vec::new();
     let mut wait = Duration::from_secs(1);
 
     loop {
         let call = Call::get(format!("/api/v1/sources/{}/stream", source.id))
+            .query("cursor", cursor.as_deref())
             .query("after", after.as_deref())
             .about(format!("source {}", source.name));
         let connected = Instant::now();
@@ -183,6 +193,8 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
 
                     match event.name.as_str() {
                         "ready" if after.is_none() => {
+                            // Not a real webhook but a mark for where the stream started, which
+                            // sorts below every webhook it sends.
                             after = Some(event.data).filter(|id| ids::check(id, ids::WEBHOOK).is_ok());
                             println!(
                                 "Listening to {}. New webhooks go to {forward}. Press Ctrl+C to stop.",
@@ -191,6 +203,12 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
                         }
                         "webhook" => match serde_json::from_str::<Webhook>(&event.data) {
                             Ok(mut webhook) => {
+                                // A catch-up after `after` sends no cursor, so the last one holds.
+                                // One too long to send back is dropped rather than kept, since an
+                                // older one would send everything since again.
+                                if let Some(next) = webhook.cursor.take() {
+                                    cursor = Some(next).filter(|next| next.len() <= MAX_CURSOR);
+                                }
                                 handled.retain(|(_, at)| at.elapsed() < REMEMBER_HANDLED);
                                 if handled.iter().any(|(id, _)| *id == webhook.id) {
                                     continue;
@@ -222,6 +240,12 @@ fn listen(api: &Api, source: &Source, forward: &str, secret: Option<&str>) -> Re
                     continue;
                 }
                 format!("Lost the connection to {}.", api.server)
+            }
+            // The server turns down a cursor it can't use anymore, like one from before its
+            // database was restored. `after` still picks up close by, so that happens quietly.
+            Err(failure) if failure.status == Some(422) && cursor.is_some() => {
+                cursor = None;
+                continue;
             }
             // A revoked token or a deleted source won't fix itself, so there's no point retrying...
             Err(failure) if failure.permanent() || after.is_none() => return Err(failure.message),
@@ -520,6 +544,7 @@ mod tests {
             rejection: None,
             duplicate_of: None,
             created_at: "2026-12-04T12:03:11Z".into(),
+            cursor: None,
         }
     }
 

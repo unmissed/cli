@@ -485,21 +485,41 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
             Err(error) => return Err(error),
         };
         resent += batch["resent"].as_u64().unwrap_or(0);
+        let capped = batch["capped"] == true;
+        // The next batch's start is sent back to the server and printed in the command that
+        // resends the rest, so it has to be a webhook ID. It must also come before this batch's
+        // start, or the loop would resend the same webhooks again and again.
         let next = batch["next_before"]
             .as_str()
-            .filter(|_| batch["capped"] == true)
+            .filter(|next| ids::check(next, ids::WEBHOOK).is_ok() && *next < before.as_str())
             .map(str::to_owned);
         batches.push(batch);
-
-        match next {
-            Some(next) => {
-                if !out.json {
-                    out.line(format!("Resent {} so far...", count(resent, "webhook")));
-                }
-                before = next;
-            }
-            None => break,
+        if !capped {
+            break;
         }
+
+        let Some(next) = next else {
+            let error = format!(
+                "{} didn't give an older webhook ID for the next batch to start from, so the resend stopped. Check the address, or update the server: https://unmissed.dev/docs/upgrade",
+                api.server
+            );
+            if out.json {
+                out.print_json(&json!({
+                    "matched": matched,
+                    "resent": resent,
+                    "batches": batches,
+                    "error": error,
+                }));
+            }
+            return Err(format!(
+                "{error}\nResent {} before it stopped. Running this command again would resend those too.",
+                count(resent, "webhook")
+            ));
+        };
+        if !out.json {
+            out.line(format!("Resent {} so far...", count(resent, "webhook")));
+        }
+        before = next;
     }
 
     if out.json {
@@ -598,7 +618,11 @@ fn pin(api: &Api) -> Result<(String, Option<Timestamp>), String> {
     let webhooks = page["webhooks"].as_array().ok_or_else(unexpected)?;
 
     let newest = match webhooks.first() {
-        Some(webhook) => webhook["id"].as_str().and_then(ids::next).ok_or_else(unexpected)?,
+        Some(webhook) => webhook["id"]
+            .as_str()
+            .filter(|id| ids::check(id, ids::WEBHOOK).is_ok())
+            .and_then(ids::next)
+            .ok_or_else(unexpected)?,
         // With no webhooks yet, nothing is older than the lowest ID there can be.
         None => NO_WEBHOOK.to_owned(),
     };
@@ -1256,6 +1280,94 @@ mod tests {
         }));
     }
 
+    /// A bulk resend endpoint that says there's more after every batch, and starts the next one
+    /// at `next_before`.
+    fn cursor_server(next_before: Value) -> TestServer {
+        TestServer::start(move |request| {
+            if request.path == "/api/v1/webhooks" {
+                return Reply::json(
+                    200,
+                    json!({"webhooks": [{"id": webhook_id(4999)}], "next_before": null}),
+                );
+            }
+            if request.query["dry_run"] == "true" {
+                return Reply::json(
+                    200,
+                    json!({"dry_run": true, "matched": 2204, "resent": 0, "capped": true, "limit": 1000, "next_before": null, "message": ""}),
+                );
+            }
+            Reply::json(
+                202,
+                json!({"dry_run": false, "matched": 2204, "resent": 1000, "capped": true, "limit": 1000, "next_before": next_before, "message": ""}),
+            )
+        })
+    }
+
+    #[test]
+    fn a_bulk_resend_stops_when_the_server_gives_no_webhook_id_to_go_on_from() {
+        let pinned = "wh_0000000000000000000000499a";
+        for next_before in [
+            json!("\u{1b}[2J\u{1b}]0;owned\u{7}"),
+            json!(format!("{}\u{9b}2J\u{7f}", webhook_id(4000))),
+            json!(format!("{}\u{1b}[2J", webhook_id(4000))),
+            json!(format!("{}' ; rm -rf ~ '", webhook_id(4000))),
+            json!(format!("src_{}", &webhook_id(4000)[3..])),
+            json!(""),
+            json!(null),
+            json!(4000),
+            // Not older than where the batch started, so it would resend the same webhooks forever.
+            json!(pinned),
+            json!(webhook_id(4999 + 100)),
+        ] {
+            let server = cursor_server(next_before.clone());
+            let (mut out, printed, _) = captured(false, Some(true));
+
+            let error = run(
+                &api(&server),
+                Command::Resend(resend_args(Some(Status::Failed), false)),
+                &mut out,
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                error,
+                format!(
+                    "{} didn't give an older webhook ID for the next batch to start from, so the resend stopped. Check the address, or update the server: https://unmissed.dev/docs/upgrade\n\
+                     Resent 1,000 webhooks before it stopped. Running this command again would resend those too.",
+                    server.url
+                ),
+                "{next_before}"
+            );
+            assert_eq!(text(&printed), "2,204 webhooks match.\n", "{next_before}");
+            // The count, then one batch, and nothing sent from the bad start.
+            let requests = server.requests_to("/api/v1/resends");
+            assert_eq!(requests.len(), 2, "{next_before}");
+            assert!(requests.iter().all(|request| request.query["before"] == pinned));
+        }
+    }
+
+    #[test]
+    fn a_bulk_resend_stopped_by_a_bad_start_says_so_in_json() {
+        let server = cursor_server(json!("\u{1b}[2J"));
+        let (mut out, printed, _) = captured(true, None);
+
+        let error = run(
+            &api(&server),
+            Command::Resend(resend_args(Some(Status::Failed), true)),
+            &mut out,
+        )
+        .unwrap_err();
+
+        assert!(!error.contains('\u{1b}'), "{error}");
+        let summary: Value = serde_json::from_str(&text(&printed)).unwrap();
+        assert_eq!(summary["matched"], 2204);
+        assert_eq!(summary["resent"], 1000);
+        assert_eq!(summary["batches"].as_array().unwrap().len(), 1);
+        assert_eq!(summary["error"], error.lines().next().unwrap());
+        assert!(summary.get("next_before").is_none());
+        assert!(summary.get("continue").is_none());
+    }
+
     #[test]
     fn a_bulk_resend_that_breaks_before_any_batch_goes_just_says_why() {
         let server = bulk_server_failing_after(2204, 0);
@@ -1290,6 +1402,35 @@ mod tests {
             assert_eq!(absolute(rejected, now), rejected);
         }
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn a_bulk_resend_wont_pin_to_anything_but_a_webhook_id() {
+        for newest in [
+            format!("src_{}", &webhook_id(4999)[3..]),
+            format!("\u{1b}x_{}", &webhook_id(4999)[3..]),
+        ] {
+            let server = TestServer::start(move |_| {
+                Reply::json(200, json!({"webhooks": [{"id": newest}], "next_before": null}))
+            });
+            let (mut out, _, _) = captured(false, Some(true));
+
+            let error = run(
+                &api(&server),
+                Command::Resend(resend_args(Some(Status::Failed), false)),
+                &mut out,
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                error,
+                format!(
+                    "{} didn't answer like an Unmissed server. Check the address.",
+                    server.url
+                )
+            );
+            assert!(server.requests_to("/api/v1/resends").is_empty());
+        }
     }
 
     #[test]

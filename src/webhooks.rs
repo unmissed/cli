@@ -500,7 +500,7 @@ fn resend_many(api: &Api, args: ResendArgs, out: &mut Output) -> Result<(), Stri
 
         let Some(next) = next else {
             let error = format!(
-                "{} didn't say where the next batch starts, so the resend stopped. Check the address, or update the server: https://unmissed.dev/docs/upgrade",
+                "{} didn't give an older webhook ID for the next batch to start from, so the resend stopped. Check the address, or update the server: https://unmissed.dev/docs/upgrade",
                 api.server
             );
             if out.json {
@@ -618,7 +618,11 @@ fn pin(api: &Api) -> Result<(String, Option<Timestamp>), String> {
     let webhooks = page["webhooks"].as_array().ok_or_else(unexpected)?;
 
     let newest = match webhooks.first() {
-        Some(webhook) => webhook["id"].as_str().and_then(ids::next).ok_or_else(unexpected)?,
+        Some(webhook) => webhook["id"]
+            .as_str()
+            .filter(|id| ids::check(id, ids::WEBHOOK).is_ok())
+            .and_then(ids::next)
+            .ok_or_else(unexpected)?,
         // With no webhooks yet, nothing is older than the lowest ID there can be.
         None => NO_WEBHOOK.to_owned(),
     };
@@ -1304,6 +1308,7 @@ mod tests {
         let pinned = "wh_0000000000000000000000499a";
         for next_before in [
             json!("\u{1b}[2J\u{1b}]0;owned\u{7}"),
+            json!(format!("{}\u{9b}2J\u{7f}", webhook_id(4000))),
             json!(format!("{}\u{1b}[2J", webhook_id(4000))),
             json!(format!("{}' ; rm -rf ~ '", webhook_id(4000))),
             json!(format!("src_{}", &webhook_id(4000)[3..])),
@@ -1327,7 +1332,7 @@ mod tests {
             assert_eq!(
                 error,
                 format!(
-                    "{} didn't say where the next batch starts, so the resend stopped. Check the address, or update the server: https://unmissed.dev/docs/upgrade\n\
+                    "{} didn't give an older webhook ID for the next batch to start from, so the resend stopped. Check the address, or update the server: https://unmissed.dev/docs/upgrade\n\
                      Resent 1,000 webhooks before it stopped. Running this command again would resend those too.",
                     server.url
                 ),
@@ -1397,6 +1402,35 @@ mod tests {
             assert_eq!(absolute(rejected, now), rejected);
         }
         assert_eq!(shell_quote("it's"), r"'it'\''s'");
+    }
+
+    #[test]
+    fn a_bulk_resend_wont_pin_to_anything_but_a_webhook_id() {
+        for newest in [
+            format!("src_{}", &webhook_id(4999)[3..]),
+            format!("\u{1b}x_{}", &webhook_id(4999)[3..]),
+        ] {
+            let server = TestServer::start(move |_| {
+                Reply::json(200, json!({"webhooks": [{"id": newest}], "next_before": null}))
+            });
+            let (mut out, _, _) = captured(false, Some(true));
+
+            let error = run(
+                &api(&server),
+                Command::Resend(resend_args(Some(Status::Failed), false)),
+                &mut out,
+            )
+            .unwrap_err();
+
+            assert_eq!(
+                error,
+                format!(
+                    "{} didn't answer like an Unmissed server. Check the address.",
+                    server.url
+                )
+            );
+            assert!(server.requests_to("/api/v1/resends").is_empty());
+        }
     }
 
     #[test]
